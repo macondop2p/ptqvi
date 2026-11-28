@@ -1,16 +1,24 @@
 {
-  "name": "tracker",
-  "version": "1.0.0",
+  "name": "ptqvi-node",
+  "version": "0.1.0",
+  "description": "PTQVI — Nodo dedicado P2P (WebTorrent + Nano XNO + PGP Trust)",
   "type": "module",
-  "description": "",
-  "main": "server-tracker.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "main": "src/daemon.js",
+  "bin": {
+    "ptqvi": "./bin/ptqvi-cli.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "scripts": {
+    "start": "node bin/ptqvi-cli.js start",
+    "dev": "node --watch bin/ptqvi-cli.js start"
+  },
   "dependencies": {
-    "bittorrent-tracker": "^11.2.3"
-  }
+    "bittorrent-tracker": "^11.2.3",
+    "nanocurrency": "^2.5.0",
+    "openpgp": "^5.11.3",
+    "webtorrent": "^2.8.5"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "MIT"
 }

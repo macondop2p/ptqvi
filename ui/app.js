@@ -1,0 +1,460 @@
+/* ========================================================================
+   PTQVI NODE — CICLO DE VIDA & ORQUESTACIÓN DE INTERFAZ (UI/APP.JS)
+   ubicacion: C:\xampp\htdocs\ptqvi\ui\app.js
+   ======================================================================== */
+
+// 1. Tarifa base: 0.0000000001 XNO (1e-10 XNO) = 1e20 RAW por pieza de 16 KB
+const RAW_POR_PIEZA = 100000000000000000000n;
+const RAW_PER_XNO = 1000000000000000000000000000000n; // 10^30 raw = 1 XNO
+const PTQVI_API_BASE = window.PTQVI_API_BASE || "/api";
+
+window.RAW_POR_PIEZA = RAW_POR_PIEZA;
+
+window.appState = Object.assign(
+  {
+    nodeName: "PTQVI-NODE",
+    apiConnected: false,
+    myWallet: localStorage.getItem("nanflix_wallet") || "",
+    saldoWallet: 0,
+    chunksRecibidos: 0,
+    chunksEnviados: 0,
+    montoAcumulado: 0,
+    currentFilter: "todos",
+    selectedInfoHash: "",
+    precioPorPiezaXNO: 0.0000000001,
+    tulpa: {
+      stoneWebTorrent: false,
+      stoneNanoRpc: false,
+      stonePgp: false,
+      flameBlueRouting: false,
+      flameYellowAllies: false
+    },
+    torrents: [],
+    pgpSummary: {}
+  },
+  window.appState || {}
+);
+
+window.p2pStats = Object.assign(
+  {
+    chunksRecibidos: 0,
+    gastosRaw: 0n,
+    chunksEnviados: 0,
+    ingresosRaw: 0n
+  },
+  window.p2pStats || {}
+);
+
+/**
+ * Conversión exacta de BigInt (raw) a string/number XNO sin desbordar Number.MAX_SAFE_INTEGER
+ */
+function rawToXnoString(rawBigInt, decimals = 10) {
+  const value = typeof rawBigInt === "bigint" ? rawBigInt : BigInt(rawBigInt || "0");
+  const isNegative = value < 0n;
+  const abs = isNegative ? -value : value;
+
+  const whole = abs / RAW_PER_XNO;
+  const remainder = abs % RAW_PER_XNO;
+  const fracFull = remainder.toString().padStart(30, "0").slice(0, decimals);
+
+  return `${isNegative ? "-" : ""}${whole.toString()}.${fracFull}`;
+}
+
+function rawToXnoNumber(rawBigInt, decimals = 10) {
+  return Number(rawToXnoString(rawBigInt, decimals));
+}
+
+/**
+ * Helper HTTP para comunicarse con el demonio PTQVI (src/api/http-server.js)
+ */
+async function ptqviApiRequest(endpoint, { method = "GET", body = null } = {}) {
+  const headers = {};
+  const adminToken = localStorage.getItem("ptqvi_admin_token") || "";
+  if (adminToken) {
+    headers["X-PTQVI-Token"] = adminToken;
+  }
+
+  const options = { method, headers };
+  if (body !== null) {
+    headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+
+  const response = await fetch(`${PTQVI_API_BASE}${endpoint}`, options);
+  const data = await response.json();
+  if (!response.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+/**
+ * Inicializa servicios de billetera Nano (delegando auto-pocket al demonio PTQVI)
+ */
+async function iniciarServiciosNanoWallet(walletOverride = null) {
+  const walletActiva =
+    walletOverride ||
+    window.appState?.myWallet ||
+    localStorage.getItem("nanflix_wallet");
+
+  if (walletActiva) {
+    window.appState.myWallet = walletActiva;
+    localStorage.setItem("nanflix_wallet", walletActiva);
+  }
+
+  try {
+    const res = await ptqviApiRequest("/nano/pocket", { method: "POST" });
+    if (res.pocketedCount > 0) {
+      registrarHandshakeLog(
+        `💰 Nodo PTQVI embolsó ${res.pocketedCount} bloque(s) XNO pendientes.`,
+        "exito"
+      );
+    }
+  } catch {
+    const passphrase = window.appState?.passphrase || "";
+    if (walletActiva && typeof window.reclamarPendientesNano === "function") {
+      window.reclamarPendientesNano(walletActiva, passphrase);
+    }
+  }
+}
+
+/**
+ * Normaliza los objetos torrent provenientes de /api/torrents al contrato de la UI
+ */
+function normalizarTorrentsDesdeApi(rawList) {
+  if (!Array.isArray(rawList)) return [];
+
+  return rawList.map((t) => {
+    const rawProgress = Number(t.progress) || 0;
+    // seeder-engine reporta 0..100; torrents-table espera ratio 0..1
+    const normalizedProgress = rawProgress > 1 ? rawProgress / 100 : rawProgress;
+
+    const upChunks = Number(t.uploadedChunks16KB) || 0;
+    const isFreeCommunity = !t.creatorWallet;
+    const shareNumerator = isFreeCommunity ? 9n : 3n;
+    const estRaw = (RAW_POR_PIEZA * BigInt(Math.round(upChunks)) * shareNumerator) / 10n;
+
+    return {
+      ...t,
+      progress: Math.min(1, Math.max(0, normalizedProgress)),
+      downloadSpeed: Number(t.downloadSpeed) || (Number(t.downloadSpeedKB) || 0) * 1024,
+      uploadSpeed: Number(t.uploadSpeed) || (Number(t.uploadSpeedKB) || 0) * 1024,
+      uploadedBytes: Number(t.uploadedBytes) || upChunks * 16384,
+      downloadedBytes: Number(t.downloadedBytes) || (Number(t.downloadedChunks16KB) || 0) * 16384,
+      estimatedEarningsXNO: rawToXnoNumber(estRaw, 10)
+    };
+  });
+}
+
+/**
+ * Sincroniza estado completo desde el demonio PTQVI (/api/status + /api/torrents)
+ */
+let _pollIntervalId = null;
+let _isSyncing = false;
+
+async function sincronizarConDemonioPtqvi() {
+  if (_isSyncing) return;
+  _isSyncing = true;
+
+  try {
+    const [statusData, torrentsData] = await Promise.all([
+      ptqviApiRequest("/status"),
+      ptqviApiRequest("/torrents")
+    ]);
+
+    const wasDisconnected = !window.appState.apiConnected;
+    window.appState.apiConnected = true;
+    window.appState.nodeName = statusData.nodeName || "PTQVI-NODE";
+    window.appState.tulpa = statusData.tulpa || window.appState.tulpa;
+    window.appState.pgpSummary = statusData.pgp || {};
+    window.appState.torrents = normalizarTorrentsDesdeApi(torrentsData.torrents);
+
+    if (wasDisconnected) {
+      registrarHandshakeLog(
+        `🔥 Conectado a ${window.appState.nodeName} (Tracker WS + API HTTP activos).`,
+        "exito"
+      );
+    }
+
+    if (statusData.nano?.walletAddress) {
+      window.appState.myWallet = statusData.nano.walletAddress;
+      localStorage.setItem("nanflix_wallet", statusData.nano.walletAddress);
+    }
+    if (typeof statusData.nano?.balanceXno === "number") {
+      window.appState.saldoWallet = statusData.nano.balanceXno;
+    }
+
+    // Recalcular contadores de bloques de 16 KB desde la telemetría real del nodo
+    let totalUpChunks = 0;
+    let totalDownChunks = 0;
+    let totalIngresosRaw = 0n;
+
+    for (const t of window.appState.torrents) {
+      const up = Number(t.uploadedChunks16KB) || 0;
+      const down = Number(t.downloadedChunks16KB) || 0;
+      const shareNum = t.creatorWallet ? 3n : 9n; // 30% con creador, 90% obra libre
+
+      totalUpChunks += up;
+      totalDownChunks += down;
+      totalIngresosRaw += (RAW_POR_PIEZA * BigInt(Math.round(up)) * shareNum) / 10n;
+    }
+
+    window.p2pStats.chunksEnviados = totalUpChunks;
+    window.p2pStats.ingresosRaw = totalIngresosRaw;
+    window.p2pStats.chunksRecibidos = totalDownChunks;
+    window.p2pStats.gastosRaw = RAW_POR_PIEZA * BigInt(Math.round(totalDownChunks));
+
+    actualizarIndicadoresTulpaDOM();
+    actualizarMetricasLiquidacion();
+    sincronizarTablaTorrentsDOM(window.appState.torrents);
+  } catch (err) {
+    if (window.appState.apiConnected) {
+      registrarHandshakeLog(`⚠️ Conexión perdida con demonio PTQVI: ${err.message}`, "error");
+    }
+    window.appState.apiConnected = false;
+    actualizarIndicadoresTulpaDOM();
+  } finally {
+    _isSyncing = false;
+  }
+}
+
+function actualizarIndicadoresTulpaDOM() {
+  const headerComponent = document.querySelector("nanflix-header");
+  if (headerComponent && typeof headerComponent.actualizarEstadoTulpa === "function") {
+    headerComponent.actualizarEstadoTulpa(window.appState);
+  }
+
+  const walletEl = document.getElementById("toolbar-wallet-address");
+  const w = window.appState.myWallet;
+  if (walletEl && w && w.length >= 64) {
+    walletEl.textContent = `${w.slice(0, 10)}...${w.slice(-6)}`;
+  }
+}
+
+function sincronizarTablaTorrentsDOM(torrents) {
+  const tableComponent = document.querySelector("nanflix-torrents-table");
+  if (tableComponent) {
+    if (typeof tableComponent.renderizar === "function") {
+      tableComponent.renderizar(torrents);
+    } else if (typeof tableComponent.renderTorrents === "function") {
+      tableComponent.renderTorrents(torrents);
+    }
+  }
+
+  document.dispatchEvent(
+    new CustomEvent("ptqvi:torrents-updated", { detail: { torrents } })
+  );
+}
+
+// 2. Inicialización Principal al Cargar el DOM
+document.addEventListener("DOMContentLoaded", async () => {
+  registrarHandshakeLog("⚡ [PTQVI UI] Inicializando consola de La Tulpa...", "info");
+
+  if (typeof window.cargarSeedLocal === "function") {
+    window.cargarSeedLocal();
+  }
+
+  hidratarEstadisticasDesdeBD();
+  actualizarMetricasLiquidacion();
+
+  await sincronizarConDemonioPtqvi();
+  await iniciarServiciosNanoWallet();
+
+  if (_pollIntervalId) clearInterval(_pollIntervalId);
+  _pollIntervalId = setInterval(() => {
+    if (document.visibilityState === "visible") {
+      sincronizarConDemonioPtqvi();
+    }
+  }, 3000);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    sincronizarConDemonioPtqvi();
+  }
+});
+
+window.addEventListener("beforeunload", () => {
+  if (_pollIntervalId) {
+    clearInterval(_pollIntervalId);
+    _pollIntervalId = null;
+  }
+});
+
+/**
+ * Reconstruye p2pStats y appState a partir de la BD local guardada en localStorage
+ */
+function hidratarEstadisticasDesdeBD() {
+  if (typeof window.obtenerBDTorrents !== "function") return;
+
+  try {
+    const db = window.obtenerBDTorrents();
+    let acumuladoRecibidos = 0;
+    let acumuladoEnviados = 0;
+    let acumuladoGastosRaw = 0n;
+    let acumuladoIngresosRaw = 0n;
+
+    Object.values(db).forEach((item) => {
+      if (!item) return;
+      const gRaw = BigInt(item.gastoRaw || "0");
+      const iRaw = BigInt(item.gananciaRaw || "0");
+
+      if (gRaw > 0n && !item.gastoTotal) {
+        item.gastoTotal = rawToXnoNumber(gRaw, 10);
+      }
+      if (iRaw > 0n && !item.gananciaTotal) {
+        item.gananciaTotal = rawToXnoNumber(iRaw, 10);
+      }
+
+      acumuladoRecibidos += Number(item.piezasRecibidas) || 0;
+      acumuladoEnviados += Number(item.piezasEnviadas) || 0;
+      acumuladoGastosRaw += gRaw;
+      acumuladoIngresosRaw += iRaw;
+    });
+
+    window.p2pStats.chunksRecibidos = acumuladoRecibidos;
+    window.p2pStats.chunksEnviados = acumuladoEnviados;
+    window.p2pStats.gastosRaw = acumuladoGastosRaw;
+    window.p2pStats.ingresosRaw = acumuladoIngresosRaw;
+
+    sincronizarAppState();
+  } catch (err) {
+    console.warn("⚠️ [PTQVI UI] No se pudo hidratar p2pStats desde BD local:", err);
+  }
+}
+
+/**
+ * Mantiene window.appState alineado con window.p2pStats
+ */
+function sincronizarAppState() {
+  window.appState.chunksRecibidos = window.p2pStats.chunksRecibidos;
+  window.appState.chunksEnviados = window.p2pStats.chunksEnviados;
+  window.appState.montoAcumulado = rawToXnoNumber(window.p2pStats.gastosRaw, 10);
+}
+
+/**
+ * 4. Punto único de entrada contable: actualiza RAM (BigInt) + Persistencia JSON
+ */
+function registrarTransaccionP2P(infoHash, tipo, piezas) {
+  const numPiezas = Number(piezas) || 0;
+  if (!infoHash || numPiezas <= 0) return;
+
+  const piezasEscaladas = BigInt(Math.round(numPiezas * 1000000));
+
+  if (tipo === "upload") {
+    const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas * 3n) / 10000000n;
+    window.p2pStats.chunksEnviados += numPiezas;
+    window.p2pStats.ingresosRaw += deltaRaw;
+  } else if (tipo === "download") {
+    const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas) / 1000000n;
+    window.p2pStats.chunksRecibidos += numPiezas;
+    window.p2pStats.gastosRaw += deltaRaw;
+  } else {
+    return;
+  }
+
+  if (typeof window.registrarTransaccionBD === "function") {
+    window.registrarTransaccionBD(infoHash, tipo, numPiezas);
+  } else if (
+    typeof window.obtenerBDTorrents === "function" &&
+    typeof window.guardarBDTorrents === "function"
+  ) {
+    const db = window.obtenerBDTorrents();
+    if (!db[infoHash]) {
+      db[infoHash] = {
+        infoHash,
+        gastoTotal: 0,
+        gananciaTotal: 0,
+        piezasRecibidas: 0,
+        piezasEnviadas: 0,
+        gastoRaw: "0",
+        gananciaRaw: "0"
+      };
+    }
+    const reg = db[infoHash];
+    if (tipo === "download") {
+      const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas) / 1000000n;
+      reg.piezasRecibidas = (Number(reg.piezasRecibidas) || 0) + numPiezas;
+      reg.gastoRaw = (BigInt(reg.gastoRaw || "0") + deltaRaw).toString();
+      reg.gastoTotal = rawToXnoNumber(BigInt(reg.gastoRaw), 10);
+    } else {
+      const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas * 3n) / 10000000n;
+      reg.piezasEnviadas = (Number(reg.piezasEnviadas) || 0) + numPiezas;
+      reg.gananciaRaw = (BigInt(reg.gananciaRaw || "0") + deltaRaw).toString();
+      reg.gananciaTotal = rawToXnoNumber(BigInt(reg.gananciaRaw), 10);
+    }
+    window.guardarBDTorrents(db);
+  }
+
+  sincronizarAppState();
+  actualizarMetricasLiquidacion();
+}
+
+/**
+ * 5. Sincroniza las métricas contables globales con el Web Component NanflixDetailsPanel
+ */
+function actualizarMetricasLiquidacion() {
+  sincronizarAppState();
+
+  const panelComponent = document.querySelector("nanflix-details-panel");
+  const gastosStr = rawToXnoString(window.p2pStats.gastosRaw, 10);
+  const ingresosStr = rawToXnoString(window.p2pStats.ingresosRaw, 10);
+
+  if (panelComponent && typeof panelComponent.actualizarLiquidaciones === "function") {
+    panelComponent.actualizarLiquidaciones({
+      chunksRecibidos: window.p2pStats.chunksRecibidos,
+      gastosXNO: Number(gastosStr),
+      chunksEnviados: window.p2pStats.chunksEnviados,
+      ingresosXNO: Number(ingresosStr)
+    });
+  } else {
+    const elRecibidos =
+      document.getElementById("stat-chunks-recibidos") ||
+      document.getElementById("stat-piezas-total");
+    const elGastos =
+      document.getElementById("stat-gastos-xno") ||
+      document.getElementById("stat-monto-liquidar");
+    const elEnviados = document.getElementById("stat-chunks-enviados");
+    const elIngresos = document.getElementById("stat-ingresos-xno");
+
+    if (elRecibidos) elRecibidos.textContent = `${Math.round(window.p2pStats.chunksRecibidos)} chunks`;
+    if (elGastos) elGastos.textContent = `${gastosStr} XNO`;
+    if (elEnviados) elEnviados.textContent = `${Math.round(window.p2pStats.chunksEnviados)} chunks`;
+    if (elIngresos) elIngresos.textContent = `${ingresosStr} XNO`;
+  }
+}
+
+/**
+ * 6. Logger visual unificado para Handshake, La Tulpa y Red Nano
+ */
+function registrarHandshakeLog(msg, tipo = "info") {
+  const panelComponent = document.querySelector("nanflix-details-panel");
+
+  if (panelComponent && typeof panelComponent.agregarLogHandshake === "function") {
+    panelComponent.agregarLogHandshake(msg, tipo);
+    return;
+  }
+
+  const log = document.getElementById("handshake-log") || document.getElementById("logs");
+  if (log) {
+    const div = document.createElement("div");
+    div.className =
+      tipo === "exito"
+        ? "text-emerald-400"
+        : tipo === "error"
+        ? "text-rose-400"
+        : "text-slate-400";
+    div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+// Exposición global limpia
+window.ptqviApiRequest = ptqviApiRequest;
+window.sincronizarConDemonioPtqvi = sincronizarConDemonioPtqvi;
+window.registrarTransaccionP2P = registrarTransaccionP2P;
+window.actualizarMetricasLiquidacion = actualizarMetricasLiquidacion;
+window.registrarHandshakeLog = registrarHandshakeLog;
+window.hidratarEstadisticasDesdeBD = hidratarEstadisticasDesdeBD;
+window.iniciarServiciosNanoWallet = iniciarServiciosNanoWallet;

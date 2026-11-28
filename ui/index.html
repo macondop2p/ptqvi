@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="es" class="h-full">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- Content Security Policy: Protege contra DOM XSS e inyecciones en local/LAN -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* https: wss:; img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:;"
+    />
+    <meta name="theme-color" content="#020617" />
+    <title>PTQVI // Nodo Dedicado P2P, La Tulpa &amp; Taquilla Nano (XNO)</title>
+
+    <link rel="manifest" href="manifest.json" />
+    <link rel="stylesheet" href="styles.css" />
+
+    <!-- Web Components Modulares de la Interfaz (Estructura Original) -->
+    <script src="components/header-bar.js" defer></script>
+    <script src="components/sidebar-filters.js" defer></script>
+    <script src="components/torrents-table.js" defer></script>
+    <script src="components/peerwallets.js" defer></script>
+    <script src="components/details-panel.js" defer></script>
+    <script src="components/modals-container.js" defer></script>
+  </head>
+
+  <body class="bg-slate-950 text-slate-200 h-full flex flex-col font-sans select-none overflow-hidden">
+    <!-- Barra Superior: Estado de La Tulpa (3 Piedras + 2 Llamas), Wallet Node y Botones -->
+    <nanflix-header></nanflix-header>
+
+    <div class="flex-grow flex overflow-hidden">
+      <!-- Barra Lateral: Filtros de Enjambres, Mingueros y La Mita -->
+      <nanflix-sidebar class="shrink-0 hidden md:block"></nanflix-sidebar>
+
+      <main class="flex-grow flex flex-col min-w-0 bg-slate-950">
+        <!-- Tabla Principal de Bobinas Sembradas en Disco + Liquidación XNO -->
+        <nanflix-torrents-table class="flex-grow overflow-y-auto"></nanflix-torrents-table>
+
+        <!-- Panel Inferior de Telemetría BEP-10, Peers Nano/PGP y Consola del Demonio -->
+        <nanflix-details-panel
+          class="h-64 border-t border-slate-800 bg-slate-900/80 flex flex-col shrink-0"
+        ></nanflix-details-panel>
+      </main>
+    </div>
+
+    <!-- MENÚ CONTEXTUAL EXTENDIDO (Conserva ID y acciones originales) -->
+    <div
+      id="torrent-context-menu"
+      class="fixed hidden bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl py-1.5 w-64 z-50 text-xs"
+      role="menu"
+    >
+      <!-- Sección Básica -->
+      <button
+        type="button"
+        data-ctx-action="reproducir"
+        class="w-full text-left px-3 py-1.5 text-slate-200 hover:bg-cyan-950/80 hover:text-cyan-400 flex items-center gap-2 transition-colors"
+      >
+        ▶️ Inspeccionar / Vista Previa
+      </button>
+      <button
+        type="button"
+        data-ctx-action="compartir"
+        class="w-full text-left px-3 py-1.5 text-slate-200 hover:bg-cyan-950/80 hover:text-cyan-400 flex items-center gap-2 transition-colors"
+      >
+        🔗 Copiar Magnet Link (`creator_wallet`)
+      </button>
+      <button
+        type="button"
+        data-ctx-action="copiar_infohash"
+        class="w-full text-left px-3 py-1.5 text-slate-200 hover:bg-cyan-950/80 hover:text-cyan-400 flex items-center gap-2 transition-colors"
+      >
+        📋 Copiar Solo InfoHash Hex
+      </button>
+
+      <div class="border-t border-slate-800 my-1"></div>
+
+      <!-- Sección Control de Red / Seeding en PTQVI -->
+      <button
+        type="button"
+        data-ctx-action="pausar"
+        class="w-full text-left px-3 py-1.5 text-slate-200 hover:bg-amber-950/80 hover:text-amber-400 flex items-center gap-2 transition-colors"
+      >
+        ⏸️ Pausar Seeding en Nodo
+      </button>
+      <button
+        type="button"
+        data-ctx-action="reanudar"
+        class="w-full text-left px-3 py-1.5 text-slate-200 hover:bg-emerald-950/80 hover:text-emerald-400 flex items-center gap-2 transition-colors"
+      >
+        ▶️ Reanudar Seeding en Nodo
+      </button>
+      <button
+        type="button"
+        data-ctx-action="reannounce"
+        class="w-full text-left px-3 py-1.5 text-slate-200 hover:bg-slate-800 hover:text-slate-300 flex items-center gap-2 transition-colors"
+      >
+        🔄 Forzar Re-Announce (Trackers)
+      </button>
+
+      <div class="border-t border-slate-800 my-1"></div>
+
+      <!-- Sección Avanzada, Nano On-Chain & Gobernanza PGP -->
+      <button
+        type="button"
+        data-ctx-action="ver_vale_nano"
+        class="w-full text-left px-3 py-1.5 text-amber-300 hover:bg-amber-950/80 flex items-center gap-2 transition-colors"
+      >
+        📜 Liquidar Micro-transacciones Nano Ahora
+      </button>
+      <button
+        type="button"
+        data-ctx-action="ver_creador"
+        class="w-full text-left px-3 py-1.5 text-purple-300 hover:bg-purple-950/80 flex items-center gap-2 transition-colors"
+      >
+        👤 Ver Billetera de Autor (`nano_...`)
+      </button>
+
+      <div class="border-t border-slate-800 my-1"></div>
+
+      <!-- Eliminar -->
+      <button
+        type="button"
+        data-ctx-action="eliminar"
+        class="w-full text-left px-3 py-1.5 text-rose-400 hover:bg-rose-950/80 hover:text-rose-300 flex items-center gap-2 transition-colors font-medium"
+      >
+        🗑️ Retirar Bobina del Nodo
+      </button>
+    </div>
+
+    <!-- Contenedor de Modales (Sembrar archivo, Añadir Magnet, Billetera Node, Gobernanza PGP) -->
+    <nanflix-modals></nanflix-modals>
+
+    <!-- Controladores y Orquestador Principal -->
+    <script src="opciones-der.js" defer></script>
+    <script src="ui-buttons.js" defer></script>
+    <script src="app.js" defer></script>
+  </body>
+</html>

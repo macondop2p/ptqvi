@@ -1,0 +1,38 @@
+{
+  "nodeName": "PTQVI-BASTION-LOCAL",
+  "network": {
+    "host": "0.0.0.0",
+    "trackerWsPort": 8000,
+    "apiHttpPort": 9000,
+    "corsAllowedOrigins": [
+      "http://localhost",
+      "https://localhost",
+      "http://127.0.0.1"
+    ]
+  },
+  "storage": {
+    "dataDir": "./data",
+    "torrentsDir": "./data/torrents",
+    "stateFile": "./data/node-state.json"
+  },
+  "p2p": {
+    "wireExtensionName": "nanflix_xno_wire",
+    "wireChunkBytes": 16384,
+    "pricePerPieceXno": "0.0000000001",
+    "bootstrapTrackers": [
+      "wss://tracker.openwebtorrent.com",
+      "wss://tracker.btorrent.xyz",
+      "wss://tracker.webtorrent.dev"
+    ]
+  },
+  "nano": {
+    "rpcUrl": "http://127.0.0.1:7076",
+    "nodeWalletAddress": "",
+    "autoPocketReceivable": true,
+    "settlementIntervalMs": 30000
+  },
+  "pgp": {
+    "adminFingerprint": "43EDF890EE3FA07AA14A42033B17E4464CABCFB8",
+    "enforceMitaBlock": true
+  }
+}

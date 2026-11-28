@@ -1,34 +1,25 @@
-// ============================================================
-// TRANSACCIONES ON-CHAIN, LISTENER WEBSOCKET & RPC (NANO.TO / CUSTOM NODE)
-// ============================================================
+/* ========================================================================
+   PTQVI NODE — PUENTE ON-CHAIN NANO (RPC + FIRMA ED25519 + AUTO-RECEIVE)
+   ubicacion: src/nano/recep-envios.js
+   ======================================================================== */
 
-const ALLOWED_RPC_ENDPOINTS = [
-  "https://rpc.nano.to",
-  "https://nano.app/api/rpc",
-  "https://nodes.nanolify.com/0"
-];
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import * as nanocurrency from "nanocurrency";
 
-const DEFAULT_WS_ENDPOINT = "wss://ws.nano.to";
-const WIRE_CHUNK_SIZE = 16384; // 16 KB (Bloque P2P estándar NanFlix)
-const RAW_PER_CHUNK = 100000000000000000000n; // 1e-10 XNO = 10^20 RAW
-
-let liquidacionEnCurso = false;
-let socketCreadorRecep = null;
-let wsKeepAliveTimer = null;
-let colaReceivePromesa = Promise.resolve();
-const hashesRecibidosProcesados = new Set();
+const ZERO_FRONTIER = "0000000000000000000000000000000000000000000000000000000000000000";
+const DEFAULT_REPRESENTATIVE = "nano_1natrium1o3z5519ifou7xii8crpxpk8y65qmkih8e8bpsjri651oza8imdd";
 
 /**
- * Convierte un monto decimal XNO (string o number) a BigInt RAW exacto (1 XNO = 10^30 RAW)
- * evitando errores de notación científica ("1e-10") o pérdida de precisión IEEE 754.
+ * Convierte un monto decimal XNO (string o number) a BigInt RAW exacto (1 XNO = 10^30 RAW).
  */
-function xnoToRawBigInt(montoXNO) {
+export function xnoToRawBigInt(montoXNO) {
   if (montoXNO === null || montoXNO === undefined) return 0n;
-
   let str = String(montoXNO).trim();
   if (!str) return 0n;
 
-  // Si viene en notación científica (ej. "1e-10"), normalizar a 30 decimales fijos
   if (/e/i.test(str)) {
     const num = Number(str);
     if (!Number.isFinite(num) || num <= 0) return 0n;
@@ -36,706 +27,391 @@ function xnoToRawBigInt(montoXNO) {
   }
 
   if (!/^\d+(\.\d+)?$/.test(str)) return 0n;
-
   const [entero, decimal = ""] = str.split(".");
-  const rawStr = entero + decimal.padEnd(30, "0").slice(0, 30);
-  return BigInt(rawStr);
+  return BigInt(entero + decimal.padEnd(30, "0").slice(0, 30));
+}
+
+export function rawToXnoNumber(rawStr, decimals = 6) {
+  try {
+    const raw = BigInt(String(rawStr || "0"));
+    if (raw <= 0n) return 0;
+    const padded = raw.toString().padStart(31, "0");
+    const intPart = padded.slice(0, -30);
+    const fracPart = padded.slice(-30);
+    return Number(Number(`${intPart}.${fracPart}`).toFixed(decimals));
+  } catch {
+    return 0;
+  }
 }
 
 /**
- * Obtiene la semilla Nano descifrada en memoria mediante WebCrypto (AES-GCM + PBKDF2)
- * con soporte de retrocompatibilidad para semillas sin cifrar (legacy).
+ * Cifra y guarda una semilla Nano (64 hex) en disco usando AES-256-GCM + PBKDF2 (Node crypto).
  */
-async function obtenerSeedSegura(passphrase = "") {
-  const encryptedSeedBase64 = localStorage.getItem("nanflix_encrypted_seed");
-  const legacySeed = localStorage.getItem("nanflix_seed");
-
-  if (!encryptedSeedBase64 && legacySeed) {
-    if (legacySeed.length === 64 || legacySeed.length === 128) {
-      console.warn("⚠️ [Seguridad] Detectada semilla legacy en texto plano. Se sugiere cifrar la billetera.");
-      return legacySeed;
-    }
+export function saveEncryptedKeystore(keystorePath, seedHex, passphrase) {
+  const cleanSeed = String(seedHex || "").trim().toUpperCase();
+  if (!/^[0-9A-F]{64}$/.test(cleanSeed)) {
+    throw new Error("La semilla Nano para el keystore del nodo debe tener 64 caracteres hexadecimales.");
+  }
+  if (!passphrase || passphrase.length < 8) {
+    throw new Error("La contraseña del keystore debe tener al menos 8 caracteres.");
   }
 
-  if (!encryptedSeedBase64) {
-    throw new Error("No hay ninguna semilla Nano almacenada localmente.");
-  }
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = crypto.pbkdf2Sync(passphrase, salt, 100000, 32, "sha256");
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
 
-  try {
-    const encryptedData = new Uint8Array(
-      atob(encryptedSeedBase64).split("").map(c => c.charCodeAt(0))
-    );
-    const salt = encryptedData.slice(0, 16);
-    const iv = encryptedData.slice(16, 28);
-    const ciphertext = encryptedData.slice(28);
+  const encrypted = Buffer.concat([cipher.update(cleanSeed, "utf-8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
 
-    const encoder = new TextEncoder();
-    const keyMaterial = await crypto.subtle.importKey(
-      "raw",
-      encoder.encode(passphrase),
-      "PBKDF2",
-      false,
-      ["deriveKey"]
-    );
-
-    const key = await crypto.subtle.deriveKey(
+  fs.mkdirSync(path.dirname(keystorePath), { recursive: true });
+  fs.writeFileSync(
+    keystorePath,
+    JSON.stringify(
       {
-        name: "PBKDF2",
-        salt: salt,
-        iterations: 100000,
-        hash: "SHA-256"
+        version: 1,
+        cipher: "aes-256-gcm",
+        salt: salt.toString("hex"),
+        iv: iv.toString("hex"),
+        authTag: authTag.toString("hex"),
+        ciphertext: encrypted.toString("hex")
       },
-      keyMaterial,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["decrypt"]
-    );
-
-    const decrypted = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: iv },
-      key,
-      ciphertext
-    );
-
-    return new TextDecoder().decode(decrypted);
-  } catch (err) {
-    throw new Error("Error al descifrar la semilla Nano: Passphrase o clave incorrecta.");
-  }
+      null,
+      2
+    ),
+    { mode: 0o600 }
+  );
 }
 
 /**
- * Deriva la clave privada ED25519 desde una semilla de 64 o 128 caracteres hexadecimales.
+ * Lee la semilla desde variable de entorno PTQVI_NANO_SEED o desde el keystore cifrado en disco.
  */
-function derivarPrivateKey(seed, NanoLib) {
-  if (seed.length === 64) {
-    if (typeof NanoLib.wallet?.fromLegacySeed === "function") {
-      return NanoLib.wallet.fromLegacySeed(seed).accounts[0].privateKey;
-    }
-    if (typeof NanoLib.deriveSecretKey === "function") {
-      return NanoLib.deriveSecretKey(seed, 0);
-    }
-  } else if (seed.length === 128) {
-    if (typeof NanoLib.wallet?.fromSeed === "function") {
-      return NanoLib.wallet.fromSeed(seed).accounts[0].privateKey;
-    }
+export function loadNodeSeed({ keystorePath, passphrase = "" } = {}) {
+  const envSeed = String(process.env.PTQVI_NANO_SEED || "").trim().toUpperCase();
+  if (/^[0-9A-F]{64}$/.test(envSeed)) {
+    return envSeed;
   }
-  throw new Error("Formato de semilla inválido o librería de criptografía no disponible.");
+
+  if (!keystorePath || !fs.existsSync(keystorePath)) {
+    throw new Error("No se encontró semilla Nano en PTQVI_NANO_SEED ni en el keystore del nodo.");
+  }
+
+  const payload = JSON.parse(fs.readFileSync(keystorePath, "utf-8"));
+  const salt = Buffer.from(payload.salt, "hex");
+  const iv = Buffer.from(payload.iv, "hex");
+  const authTag = Buffer.from(payload.authTag, "hex");
+  const ciphertext = Buffer.from(payload.ciphertext, "hex");
+
+  const key = crypto.pbkdf2Sync(passphrase, salt, 100000, 32, "sha256");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(authTag);
+
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf-8");
+  if (!/^[0-9A-F]{64}$/.test(decrypted)) {
+    throw new Error("Keystore corrupto o passphrase incorrecta.");
+  }
+  return decrypted;
 }
 
 /**
- * Cliente RPC genérico seguro con verificación de dominios permitidos.
+ * Crea el cliente RPC y gestor de transacciones on-chain para el demonio PTQVI.
  */
-async function nanoRPC(action, data = {}) {
-  const endpoint = window.appState?.rpcEndpoint || "https://rpc.nano.to";
-  const esEndpointSeguro = ALLOWED_RPC_ENDPOINTS.some(allowed => endpoint.startsWith(allowed));
-  const apiKey = (esEndpointSeguro && window.appState?.apiKey) ? window.appState.apiKey : undefined;
+export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) {
+  const events = new EventEmitter();
+  const keystorePath = path.resolve(dataDir, "nano-keystore.json");
 
-  const payload = {
-    action,
-    ...(apiKey && { key: apiKey }),
-    ...data
-  };
+  const rpcEndpoints = [
+    config?.nano?.rpcUrl || "http://127.0.0.1:7076",
+    "https://rpc.nano.to",
+    "https://mynano.ninja/api/node"
+  ].filter(Boolean);
 
-  const headers = { "Content-Type": "application/json" };
-  if (apiKey) {
-    headers["Authorization"] = `Bearer ${apiKey}`;
+  const apiKey = process.env.PTQVI_NANO_RPC_KEY || config?.nano?.apiKey || "";
+  const passphrase = process.env.PTQVI_KEYSTORE_PASS || config?.nano?.passphrase || "";
+
+  let txQueue = Promise.resolve();
+  const processedReceiveHashes = new Set();
+  let pocketPollTimer = null;
+
+  function deriveAccountFromSeed(seedHex, index = 0) {
+    const secretKey = nanocurrency.deriveSecretKey(seedHex, index);
+    const publicKey = nanocurrency.derivePublicKey(secretKey);
+    const address = nanocurrency.deriveAddress(publicKey, { useNanoPrefix: true });
+    return { secretKey, publicKey, address };
   }
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: headers,
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    throw new Error(`Error HTTP RPC ${response.status}: ${response.statusText}`);
-  }
-
-  const json = await response.json();
-  if (json.error) {
-    throw new Error(`RPC Node Error: ${json.error}`);
-  }
-
-  return json;
-}
-
-/**
- * Firma localmente y transmite una transacción 'send' on-chain.
- */
-async function enviarMicropagoReal(destinatario, montoXNO, passphrase = "") {
-  const NanoLib = typeof window.getNanoLib === "function" ? window.getNanoLib() : (window.NanocurrencyWeb || null);
-  const currentWallet = window.appState?.myWallet || localStorage.getItem("nanflix_wallet");
-
-  destinatario = String(destinatario || "").trim();
-
-  if (!currentWallet) {
-    throw new Error("No hay una billetera origen configurada.");
-  }
-
-  if (!destinatario || (!destinatario.startsWith("nano_") && !destinatario.startsWith("xrb_"))) {
-    throw new Error("La dirección del destinatario no es una cuenta Nano válida.");
-  }
-
-  const rawBigInt = xnoToRawBigInt(montoXNO);
-  if (rawBigInt <= 0n) {
-    throw new Error("El monto a enviar debe ser mayor a 0 XNO.");
-  }
-
-  if (!NanoLib) {
-    throw new Error("La librería de criptografía Nano (NanocurrencyWeb) no está disponible.");
-  }
-
-  let privateKey = null;
-
-  try {
-    const currentSeed = await obtenerSeedSegura(passphrase);
-    privateKey = derivarPrivateKey(currentSeed, NanoLib);
-
-    console.log(`🔄 [Nano RPC] Consultando estado de la cuenta origen: ${currentWallet}...`);
-    const accountInfo = await nanoRPC("account_info", {
-      account: currentWallet,
-      representative: true
-    });
-
-    const rawAmountStr = rawBigInt.toString();
-    const currentBalanceRaw = accountInfo.balance;
-
-    if (BigInt(currentBalanceRaw) < rawBigInt) {
-      const balanceNANO = NanoLib.tools
-        ? NanoLib.tools.convert(currentBalanceRaw, "RAW", "NANO")
-        : (Number(currentBalanceRaw) / 1e30).toFixed(10);
-
-      throw new Error(`Saldo insuficiente: Tienes ${balanceNANO} XNO y requieres ${Number(montoXNO).toFixed(10)} XNO.`);
+  function getActiveWalletAddress() {
+    if (config?.nano?.nodeWalletAddress && nanocurrency.checkAddress(config.nano.nodeWalletAddress)) {
+      return config.nano.nodeWalletAddress;
     }
-
-    console.log("⚙️ [Nano RPC] Generando PoW para el bloque send...");
-    const workResponse = await nanoRPC("work_generate", { hash: accountInfo.frontier });
-
-    if (!workResponse || !workResponse.work) {
-      throw new Error("No se pudo obtener el PoW necesario para la transacción.");
+    try {
+      const seed = loadNodeSeed({ keystorePath, passphrase });
+      return deriveAccountFromSeed(seed, 0).address;
+    } catch {
+      return "";
     }
-
-    console.log("🔑 Firmando bloque de transacción localmente...");
-    let signedBlock = null;
-
-    if (NanoLib.block && typeof NanoLib.block.send === "function") {
-      signedBlock = NanoLib.block.send(
-        {
-          walletBalanceRaw: currentBalanceRaw,
-          fromAddress: currentWallet,
-          toAddress: destinatario,
-          representativeAddress: accountInfo.representative || currentWallet,
-          frontier: accountInfo.frontier,
-          amountRaw: rawAmountStr,
-          work: workResponse.work
-        },
-        privateKey
-      );
-    } else {
-      throw new Error("Método de firma de bloques no soportado por la librería instalada.");
-    }
-
-    console.log("🚀 Transmitiendo transacción On-Chain a la red Nano...");
-    const processResponse = await nanoRPC("process", {
-      json_block: "true",
-      subtype: "send",
-      block: signedBlock
-    });
-
-    if (processResponse && processResponse.hash) {
-      console.log("✅ Transacción confirmada en la Blockchain:", processResponse.hash);
-      return {
-        exito: true,
-        hash: processResponse.hash,
-        monto: montoXNO,
-        rawAmount: rawBigInt,
-        destinatario: destinatario
-      };
-    } else {
-      throw new Error(processResponse.error || "Fallo al procesar el bloque send.");
-    }
-  } catch (error) {
-    console.error("❌ Error en enviarMicropagoReal:", error);
-    throw error;
-  } finally {
-    privateKey = null; // Limpieza estricta de la clave privada en memoria
-  }
-}
-
-// ============================================================
-// AUTO-RECEIVE ON-CHAIN & WEBSOCKET LISTENER EN TIEMPO REAL
-// ============================================================
-
-/**
- * Encola la recepción de bloques para evitar condiciones de carrera (forks)
- * cuando llegan múltiples depósitos simultáneos.
- */
-function encolarBloqueReceive(wallet, sendHash, amountRaw, passphrase = "") {
-  if (!wallet || !sendHash || hashesRecibidosProcesados.has(sendHash)) return colaReceivePromesa;
-  hashesRecibidosProcesados.add(sendHash);
-
-  colaReceivePromesa = colaReceivePromesa
-    .then(() => procesarBloqueReceive(wallet, sendHash, amountRaw, passphrase))
-    .catch((err) => {
-      hashesRecibidosProcesados.delete(sendHash); // Permitir reintento ante fallo transitorio
-      console.error("⚠️ [Nano Receive Queue] Error en bloque encolado:", err);
-    });
-
-  return colaReceivePromesa;
-}
-
-/**
- * Escucha en tiempo real bloques 'send' dirigidos a la cuenta creadora y ejecuta el auto-receive.
- */
-function iniciarEscuchaCreador(creatorWallet, passphrase = "") {
-  const walletActiva = creatorWallet || window.appState?.myWallet || localStorage.getItem("nanflix_wallet");
-  if (!walletActiva) return;
-
-  const wsUrl = window.appState?.wsEndpoint || DEFAULT_WS_ENDPOINT;
-
-  if (
-    socketCreadorRecep &&
-    (socketCreadorRecep.readyState === WebSocket.OPEN || socketCreadorRecep.readyState === WebSocket.CONNECTING)
-  ) {
-    return;
   }
 
-  try {
-    socketCreadorRecep = new WebSocket(wsUrl);
+  /**
+   * Ejecuta una llamada RPC con fallback automático entre nodo local (7076) y nodos públicos.
+   */
+  async function callRpc(action, params = {}) {
+    let lastError = null;
 
-    socketCreadorRecep.onopen = () => {
-      console.log(`📡 [Nano WebSocket] Escuchando depósitos en tiempo real para: ${walletActiva}`);
-      socketCreadorRecep.send(JSON.stringify({
-        action: "subscribe",
-        topic: "confirmation",
-        options: {
-          accounts: [walletActiva]
-        }
-      }));
-
-      // Keep-alive cada 25s para evitar desconexiones por inactividad
-      if (wsKeepAliveTimer) clearInterval(wsKeepAliveTimer);
-      wsKeepAliveTimer = setInterval(() => {
-        if (socketCreadorRecep && socketCreadorRecep.readyState === WebSocket.OPEN) {
-          socketCreadorRecep.send(JSON.stringify({ action: "ping" }));
-        }
-      }, 25000);
-    };
-
-    socketCreadorRecep.onmessage = async (event) => {
+    for (const endpoint of rpcEndpoints) {
       try {
-        // Normalizar payload si el nodo envía Blob o ArrayBuffer (wss://ws.nano.to)
-        let rawText = "";
-        if (typeof event.data === "string") {
-          rawText = event.data;
-        } else if (event.data instanceof Blob) {
-          rawText = await event.data.text();
-        } else if (event.data instanceof ArrayBuffer) {
-          rawText = new TextDecoder().decode(event.data);
-        }
+        const headers = { "Content-Type": "application/json" };
+        if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
 
-        rawText = rawText.trim();
-        if (!rawText || !rawText.startsWith("{")) return; // Ignorar heartbeats texto plano ("pong", "ok")
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            action,
+            ...(apiKey ? { key: apiKey } : {}),
+            ...params
+          }),
+          signal: AbortSignal.timeout(10000)
+        });
 
-        const data = JSON.parse(rawText);
-        if (data.topic === "confirmation" && data.message?.block?.link_as_account === walletActiva) {
-          const sendHash = data.message.hash;
-          const amountRaw = data.message.amount;
-
-          console.log(`📥 [Nano WS] Pago entrante detectado | Send Hash: ${sendHash} | Raw: ${amountRaw}`);
-          encolarBloqueReceive(walletActiva, sendHash, amountRaw, passphrase);
-        }
+        if (!res.ok) throw new Error(`HTTP ${res.status} en ${endpoint}`);
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        return data;
       } catch (err) {
-        console.error("⚠️ [Nano WS Error procesando mensaje]:", err);
+        lastError = err;
       }
-    };
+    }
 
-    socketCreadorRecep.onerror = (err) => console.error("❌ [Nano WS Error]:", err);
-    socketCreadorRecep.onclose = () => {
-      if (wsKeepAliveTimer) {
-        clearInterval(wsKeepAliveTimer);
-        wsKeepAliveTimer = null;
-      }
-      socketCreadorRecep = null;
-      console.warn("🔄 [Nano WS] Conexión cerrada. Reconectando en 5 segundos...");
-      setTimeout(() => {
-        const siguienteWallet = window.appState?.myWallet || localStorage.getItem("nanflix_wallet") || walletActiva;
-        iniciarEscuchaCreador(siguienteWallet, passphrase);
-      }, 5000);
-    };
-  } catch (err) {
-    console.error("❌ [Nano WS Exception]:", err);
-  }
-}
-
-/**
- * Genera, firma y transmite un bloque 'receive' (state) para consolidar fondos recibidos.
- */
-async function procesarBloqueReceive(wallet, sendHash, amountRaw, passphrase = "") {
-  const NanoLib = typeof window.getNanoLib === "function" ? window.getNanoLib() : (window.NanocurrencyWeb || null);
-  if (!NanoLib) {
-    throw new Error("No se puede procesar el bloque receive: NanoLib no cargada.");
+    throw new Error(`Fallo en todos los nodos RPC Nano (${action}): ${lastError?.message}`);
   }
 
-  let privateKey = null;
+  /**
+   * Firma y transmite un bloque 'send' individual de forma serializada (evita forks).
+   */
+  function sendNano(toAddress, amountXno) {
+    const task = async () => {
+      const recipient = String(toAddress || "").trim().toLowerCase();
+      if (!nanocurrency.checkAddress(recipient)) {
+        throw new Error(`Dirección Nano destino inválida: ${recipient}`);
+      }
 
-  try {
-    console.log(`🔄 [Nano RPC] Consultando frontera para auto-receive en: ${wallet}...`);
-    let accountInfo = null;
-    let isNewAccount = false;
+      const rawAmount = xnoToRawBigInt(amountXno);
+      if (rawAmount <= 0n) {
+        throw new Error("El monto a enviar debe ser mayor a 0 XNO.");
+      }
+
+      const seed = loadNodeSeed({ keystorePath, passphrase });
+      const { secretKey, address: fromAddress } = deriveAccountFromSeed(seed, 0);
+
+      const accountInfo = await callRpc("account_info", {
+        account: fromAddress,
+        representative: true
+      });
+
+      const currentBalanceRaw = BigInt(accountInfo.balance || "0");
+      if (currentBalanceRaw < rawAmount) {
+        throw new Error(
+          `Saldo insuficiente en nodo PTQVI (${rawToXnoNumber(currentBalanceRaw)} XNO < ${amountXno} XNO)`
+        );
+      }
+
+      const newBalanceRaw = (currentBalanceRaw - rawAmount).toString();
+      const workResp = await callRpc("work_generate", { hash: accountInfo.frontier });
+      if (!workResp?.work) throw new Error("No se pudo generar PoW para bloque send.");
+
+      const { hash, block } = nanocurrency.createBlock(secretKey, {
+        balance: newBalanceRaw,
+        link: recipient,
+        previous: accountInfo.frontier,
+        representative: accountInfo.representative || DEFAULT_REPRESENTATIVE,
+        work: workResp.work
+      });
+
+      const processResp = await callRpc("process", {
+        json_block: "true",
+        subtype: "send",
+        block
+      });
+
+      const txHash = processResp?.hash || hash;
+      events.emit("tx:sent", { txHash, fromAddress, toAddress: recipient, amountXno });
+      return { txHash, address: recipient, amountXno };
+    };
+
+    txQueue = txQueue.then(task, task);
+    return txQueue;
+  }
+
+  /**
+   * Ejecuta un lote de micropagos (Creador / Mingueros / Teatro) para wire-payment.js.
+   */
+  async function executeOnChainBatch(recipients = []) {
+    const settled = [];
+    for (const item of recipients) {
+      try {
+        const res = await sendNano(item.address, item.amountXno);
+        settled.push({
+          role: item.role,
+          peerId: item.peerId || "",
+          address: res.address,
+          amountXno: res.amountXno,
+          txHash: res.txHash
+        });
+      } catch (err) {
+        events.emit("tx:error", { recipient: item.address, error: err.message });
+      }
+    }
+    return settled;
+  }
+
+  /**
+   * Verifica on-chain mediante 'block_info' si un recibo BEP-10 es auténtico.
+   */
+  async function verifyOnChainReceipt(txHash, expectedRecipient = "") {
+    const cleanHash = String(txHash || "").trim().toUpperCase();
+    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+      return { verified: false, amountXno: 0 };
+    }
 
     try {
-      accountInfo = await nanoRPC("account_info", { account: wallet, representative: true });
-    } catch (e) {
-      isNewAccount = true;
-    }
-
-    const previousHash = isNewAccount
-      ? "0000000000000000000000000000000000000000000000000000000000000000"
-      : accountInfo.frontier;
-
-    // NanoLib.block.receive suma internamente walletBalanceRaw + amountRaw
-    const currentBalanceRawStr = isNewAccount ? "0" : BigInt(accountInfo.balance || "0").toString();
-    const incomingAmountRawStr = BigInt(amountRaw).toString();
-    const representative = (!isNewAccount && accountInfo.representative) ? accountInfo.representative : wallet;
-
-    const powTarget = isNewAccount ? wallet : previousHash;
-    console.log("⚙️ [Nano RPC] Generando PoW para bloque receive...");
-    const workResp = await nanoRPC("work_generate", { hash: powTarget });
-
-    if (!workResp || !workResp.work) {
-      throw new Error("No se pudo generar PoW para el bloque receive.");
-    }
-
-    const currentSeed = await obtenerSeedSegura(passphrase);
-    privateKey = derivarPrivateKey(currentSeed, NanoLib);
-
-    console.log("🔑 Firmando bloque receive localmente...");
-    let signedBlock = null;
-
-    if (NanoLib.block && typeof NanoLib.block.receive === "function") {
-      signedBlock = NanoLib.block.receive(
-        {
-          walletBalanceRaw: currentBalanceRawStr,
-          toAddress: wallet,
-          representativeAddress: representative,
-          frontier: previousHash,
-          transactionHash: sendHash,
-          amountRaw: incomingAmountRawStr,
-          work: workResp.work
-        },
-        privateKey
-      );
-    } else {
-      throw new Error("Librería de criptografía no soporta NanoLib.block.receive.");
-    }
-
-    console.log("🚀 Transmitiendo bloque Receive On-Chain...");
-    const processResp = await nanoRPC("process", {
-      json_block: "true",
-      subtype: "receive",
-      block: signedBlock
-    });
-
-    if (processResp && processResp.hash) {
-      console.log(`✅ Bloque Receive Confirmado On-Chain: ${processResp.hash}`);
-      if (typeof window.actualizarBalanceUI === "function") {
-        window.actualizarBalanceUI();
+      const info = await callRpc("block_info", { json_block: "true", hash: cleanHash });
+      if (!info || info.confirmed === "false") {
+        return { verified: false, amountXno: 0 };
       }
-      return processResp.hash;
-    } else {
-      throw new Error(processResp?.error || "Fallo al transmitir el bloque receive.");
-    }
-  } catch (error) {
-    console.error("💥 Error durante el flujo auto-receive:", error);
-    throw error;
-  } finally {
-    privateKey = null;
-  }
-}
 
-/**
- * Reclama bloques 'send' pendientes (receivable) acumulados mientras el nodo estaba offline.
- */
-async function reclamarPendientesNano(wallet, passphrase = "") {
-  const walletObjetivo = wallet || window.appState?.myWallet || localStorage.getItem("nanflix_wallet");
-  if (!walletObjetivo) return;
+      const subtype = info.subtype || info.contents?.subtype;
+      const linkAccount = String(info.contents?.link_as_account || "").toLowerCase();
 
-  try {
-    const resp = await nanoRPC("receivable", {
-      account: walletObjetivo,
-      count: "50",
-      source: true
-    });
-
-    const bloques = resp?.blocks;
-    if (!bloques || typeof bloques !== "object" || Array.isArray(bloques)) return;
-
-    for (const [sendHash, info] of Object.entries(bloques)) {
-      const amountRaw = typeof info === "object" ? info.amount : info;
-      console.log(`📥 [Nano Pendiente] Encolando bloque ${sendHash.substring(0, 12)}... (${amountRaw} raw)`);
-      await encolarBloqueReceive(walletObjetivo, sendHash, amountRaw, passphrase);
-    }
-  } catch (err) {
-    console.warn("⚠️ [Nano Receivable] No se pudieron consultar pendientes:", err.message);
-  }
-}
-
-// ============================================================
-// LIQUIDACIÓN MULTI-PEER SOBRE LA RED NANO
-// ============================================================
-async function ejecutarLiquidacionOnChain(infoHashTarget = null) {
-  if (liquidacionEnCurso) {
-    console.warn("⏳ [Liquidación] Ya hay una liquidación On-Chain en progreso.");
-    return;
-  }
-
-  const db = (typeof window.obtenerBDTorrents === "function") ? window.obtenerBDTorrents() : {};
-
-  if (!infoHashTarget && window.wtClient && window.wtClient.torrents.length > 0) {
-    infoHashTarget = window.wtClient.torrents[0].infoHash;
-  }
-
-  // 1. Obtener monto total acumulado desde BD con respaldo en p2pStats (BigInt)
-  let montoTotalAcumulado = 0;
-  if (infoHashTarget && db[infoHashTarget]) {
-    montoTotalAcumulado = Number(db[infoHashTarget].gastoTotal) || 0;
-  } else {
-    Object.values(db).forEach(item => {
-      if (item && item.gastoTotal) montoTotalAcumulado += Number(item.gastoTotal) || 0;
-    });
-  }
-
-  if (window.p2pStats?.gastosRaw && BigInt(window.p2pStats.gastosRaw) > 0n) {
-    const montoDesdeRaw = Number(BigInt(window.p2pStats.gastosRaw)) / 1e30;
-    if (montoDesdeRaw > montoTotalAcumulado) {
-      montoTotalAcumulado = montoDesdeRaw;
-    }
-  }
-
-  if (montoTotalAcumulado <= 0) {
-    alert("No hay fondos acumulados para liquidar.");
-    return;
-  }
-
-  if (!infoHashTarget || !window.torrentPeerWallets?.has(infoHashTarget)) {
-    alert("❌ Operación Cancelada: No se encontraron registros de peers para este contenido.");
-    return;
-  }
-
-  const mapaPeers = window.torrentPeerWallets.get(infoHashTarget);
-  const walletPiezasMap = new Map();
-  let totalBloquesConWallet = 0;
-  let creatorWallet = null;
-
-  // 2. Normalización y agrupación de transferencias por Wallet (1 pieza = 1 bloque de 16 KB)
-  for (const [peerId, data] of mapaPeers.entries()) {
-    let posibleWallet = typeof data === "object" ? (data.wallet || data.nanoWallet || "") : data;
-    posibleWallet = String(posibleWallet).trim();
-
-    let bloques16KB = 0;
-    let bytesTransferidos = 0;
-
-    if (typeof data === "object") {
-      if (data.bytes) {
-        bytesTransferidos = Number(data.bytes) || 0;
-        bloques16KB = bytesTransferidos / WIRE_CHUNK_SIZE;
-      } else if (data.piezas) {
-        bloques16KB = Number(data.piezas) || 0;
-        bytesTransferidos = bloques16KB * WIRE_CHUNK_SIZE;
+      if (subtype !== "send") {
+        return { verified: false, amountXno: 0 };
       }
-    }
-
-    const esValida = typeof window.validarDireccionNano === "function"
-      ? window.validarDireccionNano(posibleWallet)
-      : (posibleWallet.startsWith("nano_") || posibleWallet.startsWith("xrb_"));
-
-    if (peerId === "creator" && posibleWallet && esValida) {
-      creatorWallet = posibleWallet;
-    }
-
-    if (posibleWallet && esValida) {
-      if (!walletPiezasMap.has(posibleWallet)) {
-        walletPiezasMap.set(posibleWallet, { bloques: 0, bytes: 0, peerIds: [] });
+      if (expectedRecipient && linkAccount !== expectedRecipient.toLowerCase()) {
+        return { verified: false, amountXno: 0 };
       }
-      const entry = walletPiezasMap.get(posibleWallet);
-      entry.bloques += bloques16KB;
-      entry.bytes += bytesTransferidos;
-      entry.peerIds.push(peerId);
-      totalBloquesConWallet += bloques16KB;
+
+      return {
+        verified: true,
+        amountXno: rawToXnoNumber(info.amount || "0", 6)
+      };
+    } catch {
+      return { verified: false, amountXno: 0 };
     }
   }
 
-  if (!creatorWallet && window.appState?.creatoresWallets?.[infoHashTarget]) {
-    creatorWallet = window.appState.creatoresWallets[infoHashTarget];
-  }
+  /**
+   * Embolsa (receive) un bloque pendiente específico de forma serializada.
+   */
+  function pocketPendingBlock(sendHash, amountRaw) {
+    const cleanHash = String(sendHash || "").trim().toUpperCase();
+    if (!cleanHash || processedReceiveHashes.has(cleanHash)) return txQueue;
+    processedReceiveHashes.add(cleanHash);
 
-  // 3. Construcción de beneficiarios
-  const beneficiarios = [];
-  walletPiezasMap.forEach((info, wallet) => {
-    if (info.bloques > 0 || wallet === creatorWallet) {
-      beneficiarios.push({
-        wallet: wallet,
-        bloques: info.bloques,
-        mb: (info.bytes / (1024 * 1024)).toFixed(2),
-        peerIdLabel: info.peerIds.find(id => id !== "creator") || info.peerIds[0] || "peer"
-      });
-    }
-  });
-
-  if (beneficiarios.length === 0) {
-    alert("❌ Operación Cancelada: No se encontró ninguna billetera Nano válida asignada a los peers de este contenido.");
-    return;
-  }
-
-  // 4. Formateo de confirmación con precisión de 10 decimales (tarifa 1e-10 XNO)
-  let resumenPagos = `⚠️ CONFIRMACIÓN DE LIQUIDACIÓN MULTI-PEER ON-CHAIN ⚠️\n\n`;
-  resumenPagos += `Monto Total a Liquidar: ${montoTotalAcumulado.toFixed(10)} XNO\n`;
-  resumenPagos += `Direcciones Destino: ${beneficiarios.length}\n\nDesglose de Pago:\n`;
-
-  const listaPagosCalculados = beneficiarios.map(b => {
-    let proporcion = 0;
-    if (totalBloquesConWallet > 0) {
-      proporcion = b.bloques / totalBloquesConWallet;
-    } else if (b.wallet === creatorWallet) {
-      proporcion = 1;
-    } else {
-      proporcion = 1 / beneficiarios.length;
-    }
-
-    const montoPeer = montoTotalAcumulado * proporcion;
-    const labelPeer = b.peerIdLabel === "creator" ? "Creador" : `Peer ${b.peerIdLabel.substring(0, 8)}...`;
-
-    resumenPagos += `- ${labelPeer} (${b.wallet.substring(0, 12)}...): ${montoPeer.toFixed(10)} XNO (${Math.round(b.bloques).toLocaleString()} bloques / ${b.mb} MB)\n`;
-
-    return {
-      wallet: b.wallet,
-      monto: montoPeer.toFixed(10),
-      montoNum: montoPeer
-    };
-  }).filter(p => parseFloat(p.monto) > 0);
-
-  resumenPagos += `\n¿Deseas procesar estas transacciones On-Chain?`;
-
-  if (!confirm(resumenPagos)) return;
-
-  // 5. Bucle de envío On-Chain con aislamiento de estado por beneficiario
-  liquidacionEnCurso = true;
-  let pagosExitosos = 0;
-  let totalPagadoXNO = 0;
-  const walletsPagadas = new Set();
-  const hashesResultado = [];
-  const passphrase = window.appState?.passphrase || "";
-
-  try {
-    for (const pago of listaPagosCalculados) {
+    const task = async () => {
       try {
-        console.log(`🚀 [Liquidación Multi-Peer] Enviando ${pago.monto} XNO a ${pago.wallet}...`);
-        const resultado = await enviarMicropagoReal(pago.wallet, pago.monto, passphrase);
+        const seed = loadNodeSeed({ keystorePath, passphrase });
+        const { secretKey, publicKey, address } = deriveAccountFromSeed(seed, 0);
 
-        if (resultado && resultado.hash) {
-          pagosExitosos++;
-          totalPagadoXNO += pago.montoNum;
-          walletsPagadas.add(pago.wallet.toLowerCase());
-          hashesResultado.push({ wallet: pago.wallet, hash: resultado.hash });
-
-          if (window.wtClient && window.wtClient.torrents) {
-            window.wtClient.torrents.forEach(t => {
-              if (t.wires) {
-                t.wires.forEach(wire => {
-                  if (typeof wire.extended === "function") {
-                    wire.extended("nano_payment", JSON.stringify({
-                      hash: resultado.hash,
-                      monto: pago.montoNum,
-                      destinatario: pago.wallet
-                    }));
-                  }
-                });
-              }
-            });
-          }
+        let accountInfo = null;
+        let isOpenBlock = false;
+        try {
+          accountInfo = await callRpc("account_info", { account: address, representative: true });
+        } catch {
+          isOpenBlock = true;
         }
-      } catch (error) {
-        console.error(`❌ [Error en Liquidación a ${pago.wallet}]:`, error);
-        alert(`Error al enviar pago a ${pago.wallet.substring(0, 12)}...:\n${error.message}`);
-      }
-    }
 
-    // 6. Limpieza contable atómica solo de las wallets efectivamente liquidadas
-    if (pagosExitosos > 0) {
-      const todosPagados = pagosExitosos === listaPagosCalculados.length;
-      const remanenteXNO = todosPagados ? 0 : Math.max(0, montoTotalAcumulado - totalPagadoXNO);
+        const previous = isOpenBlock ? ZERO_FRONTIER : accountInfo.frontier;
+        const currentBalance = isOpenBlock ? 0n : BigInt(accountInfo.balance || "0");
+        const newBalance = (currentBalance + BigInt(amountRaw)).toString();
+        const representative = (!isOpenBlock && accountInfo.representative)
+          ? accountInfo.representative
+          : DEFAULT_REPRESENTATIVE;
 
-      if (infoHashTarget) {
-        if (!db[infoHashTarget]) db[infoHashTarget] = { infoHash: infoHashTarget };
-        db[infoHashTarget].gastoTotal = Number(remanenteXNO.toFixed(10));
-        db[infoHashTarget].gastoRaw = todosPagados ? "0" : xnoToRawBigInt(remanenteXNO).toString();
-        if (typeof window.guardarBDTorrents === "function") {
-          window.guardarBDTorrents(db, true);
-        }
-      }
+        const powTarget = isOpenBlock ? publicKey : previous;
+        const workResp = await callRpc("work_generate", { hash: powTarget });
+        if (!workResp?.work) throw new Error("No se pudo generar PoW para bloque receive.");
 
-      // Reiniciar piezas únicamente de los peers cuya wallet recibió confirmación On-Chain
-      mapaPeers.forEach((datosPeer) => {
-        if (datosPeer && typeof datosPeer === "object") {
-          const w = String(datosPeer.wallet || datosPeer.nanoWallet || "").trim().toLowerCase();
-          if (todosPagados || walletsPagadas.has(w)) {
-            datosPeer.piezas = 0;
-            if (datosPeer.bytes) datosPeer.bytes = 0;
-          }
-        }
-      });
-
-      // Actualizar acumuladores en RAM
-      if (window.p2pStats) {
-        if (todosPagados) {
-          window.p2pStats.gastosRaw = 0n;
-          window.p2pStats.chunksRecibidos = 0;
-        } else {
-          const pagadoRaw = xnoToRawBigInt(totalPagadoXNO);
-          window.p2pStats.gastosRaw = window.p2pStats.gastosRaw > pagadoRaw
-            ? window.p2pStats.gastosRaw - pagadoRaw
-            : 0n;
-          window.p2pStats.chunksRecibidos = Number(window.p2pStats.gastosRaw / RAW_PER_CHUNK);
-        }
-      }
-      if (window.appState) {
-        window.appState.montoAcumulado = Number(remanenteXNO.toFixed(10));
-        if (todosPagados) window.appState.chunksRecibidos = 0;
-      }
-
-      if (typeof window.actualizarMetricasLiquidacion === "function") {
-        window.actualizarMetricasLiquidacion();
-      }
-      if (typeof window.renderizarTablaPeers === "function") {
-        window.renderizarTablaPeers(infoHashTarget);
-      }
-      if (window.wtClient && window.wtClient.torrents) {
-        window.wtClient.torrents.forEach(t => {
-          if (typeof window.actualizarFilaTabla === "function") {
-            window.actualizarFilaTabla(t, t.progress === 1 || t.uploaded > 0);
-          }
+        const { hash, block } = nanocurrency.createBlock(secretKey, {
+          balance: newBalance,
+          link: cleanHash,
+          previous,
+          representative,
+          work: workResp.work
         });
+
+        const processResp = await callRpc("process", {
+          json_block: "true",
+          subtype: isOpenBlock ? "open" : "receive",
+          block
+        });
+
+        const receiveHash = processResp?.hash || hash;
+        const amountXno = rawToXnoNumber(amountRaw, 6);
+        events.emit("tx:received", { receiveHash, sendHash: cleanHash, address, amountXno });
+        return receiveHash;
+      } catch (err) {
+        processedReceiveHashes.delete(cleanHash);
+        events.emit("tx:error", { sendHash: cleanHash, error: err.message });
+        return null;
       }
+    };
 
-      let msgExito = `✅ ¡Liquidación On-Chain completada con éxito!\n\nTransacciones enviadas: ${pagosExitosos}/${listaPagosCalculados.length}\n\nHashes:\n`;
-      hashesResultado.forEach(h => {
-        msgExito += `${h.wallet.substring(0, 12)}... -> ${h.hash.substring(0, 16)}...\n`;
-      });
-      alert(msgExito);
-    }
-  } finally {
-    liquidacionEnCurso = false;
+    txQueue = txQueue.then(task, task);
+    return txQueue;
   }
-}
 
-// ============================================================
-// EXPOSICIÓN GLOBAL A WINDOW (VANILLA JS COMPATIBLE)
-// ============================================================
-window.obtenerSeedSegura = obtenerSeedSegura;
-window.nanoRPC = nanoRPC;
-window.enviarMicropagoReal = enviarMicropagoReal;
-window.iniciarEscuchaCreador = iniciarEscuchaCreador;
-window.procesarBloqueReceive = procesarBloqueReceive;
-window.reclamarPendientesNano = reclamarPendientesNano;
-window.ejecutarLiquidacionOnChain = ejecutarLiquidacionOnChain;
+  /**
+   * Consulta 'receivable' y embolsa todos los depósitos pendientes del nodo.
+   */
+  async function sweepReceivableBlocks() {
+    const address = getActiveWalletAddress();
+    if (!address) return 0;
+
+    try {
+      const resp = await callRpc("receivable", {
+        account: address,
+        count: "50",
+        source: true
+      });
+
+      const blocks = resp?.blocks;
+      if (!blocks || typeof blocks !== "object" || Array.isArray(blocks)) return 0;
+
+      const entries = Object.entries(blocks);
+      for (const [sendHash, info] of entries) {
+        const amountRaw = typeof info === "object" ? info.amount : info;
+        await pocketPendingBlock(sendHash, amountRaw);
+      }
+      return entries.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  function startAutoPocket(intervalMs = 30000) {
+    stopAutoPocket();
+    sweepReceivableBlocks();
+    pocketPollTimer = setInterval(sweepReceivableBlocks, intervalMs);
+  }
+
+  function stopAutoPocket() {
+    if (pocketPollTimer) {
+      clearInterval(pocketPollTimer);
+      pocketPollTimer = null;
+    }
+  }
+
+  return {
+    events,
+    keystorePath,
+    getActiveWalletAddress,
+    callRpc,
+    sendNano,
+    executeOnChainBatch,
+    verifyOnChainReceipt,
+    pocketPendingBlock,
+    sweepReceivableBlocks,
+    startAutoPocket,
+    stopAutoPocket
+  };
+}
