@@ -17,6 +17,9 @@
     "openpgp": "^5.11.3",
     "webtorrent": "^2.8.5"
   },
+  "overrides": {
+    "uint8-util": "1.0.3"
+  },
   "engines": {
     "node": ">=18.0.0"
   },

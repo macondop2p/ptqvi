@@ -14,6 +14,7 @@ window.appState = Object.assign(
   {
     nodeName: "PTQVI-NODE",
     apiConnected: false,
+    adminToken: localStorage.getItem("ptqvi_admin_token") || "",
     myWallet: localStorage.getItem("nanflix_wallet") || "",
     saldoWallet: 0,
     chunksRecibidos: 0,
@@ -21,6 +22,7 @@ window.appState = Object.assign(
     montoAcumulado: 0,
     currentFilter: "todos",
     selectedInfoHash: "",
+    activeDetailTab: "resumen",
     precioPorPiezaXNO: 0.0000000001,
     tulpa: {
       stoneWebTorrent: false,
@@ -67,21 +69,29 @@ function rawToXnoNumber(rawBigInt, decimals = 10) {
 /**
  * Helper HTTP para comunicarse con el demonio PTQVI (src/api/http-server.js)
  */
-async function ptqviApiRequest(endpoint, { method = "GET", body = null } = {}) {
-  const headers = {};
-  const adminToken = localStorage.getItem("ptqvi_admin_token") || "";
+async function ptqviApiRequest(endpoint, { method = "GET", body = null, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
+  const adminToken =
+    window.appState?.adminToken || localStorage.getItem("ptqvi_admin_token") || "";
   if (adminToken) {
     headers["X-PTQVI-Token"] = adminToken;
   }
 
   const options = { method, headers };
   if (body !== null) {
-    headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(body);
+    if (typeof body === "string") {
+      headers["Content-Type"] = headers["Content-Type"] || "application/json";
+      options.body = body;
+    } else if (body instanceof FormData) {
+      options.body = body;
+    } else {
+      headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
   }
 
   const response = await fetch(`${PTQVI_API_BASE}${endpoint}`, options);
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok || data.ok === false) {
     throw new Error(data.error || `HTTP ${response.status}`);
   }
@@ -125,9 +135,10 @@ function normalizarTorrentsDesdeApi(rawList) {
   if (!Array.isArray(rawList)) return [];
 
   return rawList.map((t) => {
+    const infoHash = String(t.infoHash || "").trim().toLowerCase();
     const rawProgress = Number(t.progress) || 0;
-    // seeder-engine reporta 0..100; torrents-table espera ratio 0..1
-    const normalizedProgress = rawProgress > 1 ? rawProgress / 100 : rawProgress;
+    const normalizedProgress =
+      t.done === true ? 1 : rawProgress > 1 ? rawProgress / 100 : rawProgress;
 
     const upChunks = Number(t.uploadedChunks16KB) || 0;
     const isFreeCommunity = !t.creatorWallet;
@@ -136,6 +147,7 @@ function normalizarTorrentsDesdeApi(rawList) {
 
     return {
       ...t,
+      infoHash,
       progress: Math.min(1, Math.max(0, normalizedProgress)),
       downloadSpeed: Number(t.downloadSpeed) || (Number(t.downloadSpeedKB) || 0) * 1024,
       uploadSpeed: Number(t.uploadSpeed) || (Number(t.uploadSpeedKB) || 0) * 1024,
@@ -144,6 +156,62 @@ function normalizarTorrentsDesdeApi(rawList) {
       estimatedEarningsXNO: rawToXnoNumber(estRaw, 10)
     };
   });
+}
+
+/**
+ * Selecciona una bobina en el estado global y sincroniza panel de detalles y peers
+ */
+function seleccionarTorrent(infoHash, targetTab = null) {
+  const normalized = String(infoHash || "").trim().toLowerCase();
+  if (!normalized) return;
+
+  window.appState.selectedInfoHash = normalized;
+  const torrentObj =
+    window.appState.torrents.find((t) => t.infoHash === normalized) || null;
+
+  const panelComponent = document.querySelector("nanflix-details-panel");
+  if (panelComponent) {
+    if (typeof panelComponent.mostrarDetalleTorrent === "function") {
+      panelComponent.mostrarDetalleTorrent(torrentObj || { infoHash: normalized });
+    } else if (typeof panelComponent.renderizar === "function") {
+      panelComponent.renderizar(torrentObj);
+    }
+  }
+
+  const peersComponent = document.querySelector("nanflix-peerwallets");
+  if (peersComponent && typeof peersComponent.renderizar === "function") {
+    peersComponent.renderizar(torrentObj?.peers || [], normalized);
+  }
+
+  if (targetTab) {
+    cambiarTabDetalle(targetTab);
+  }
+}
+
+/**
+ * Cambia la pestaña activa en el panel inferior de detalles
+ */
+function cambiarTabDetalle(tabName) {
+  const cleanTab = String(tabName || "").trim().toLowerCase();
+  if (!cleanTab) return;
+
+  window.appState.activeDetailTab = cleanTab;
+  const panelComponent = document.querySelector("nanflix-details-panel");
+  if (panelComponent) {
+    if (typeof panelComponent.cambiarTab === "function") {
+      panelComponent.cambiarTab(cleanTab);
+      return;
+    }
+    if (typeof panelComponent.activarTab === "function") {
+      panelComponent.activarTab(cleanTab);
+      return;
+    }
+  }
+
+  const tabBtn = document.querySelector(`[data-detail-tab="${cleanTab}"]`);
+  if (tabBtn && typeof tabBtn.click === "function") {
+    tabBtn.click();
+  }
 }
 
 /**
@@ -207,6 +275,10 @@ async function sincronizarConDemonioPtqvi() {
     actualizarIndicadoresTulpaDOM();
     actualizarMetricasLiquidacion();
     sincronizarTablaTorrentsDOM(window.appState.torrents);
+
+    if (window.appState.selectedInfoHash) {
+      seleccionarTorrent(window.appState.selectedInfoHash);
+    }
   } catch (err) {
     if (window.appState.apiConnected) {
       registrarHandshakeLog(`⚠️ Conexión perdida con demonio PTQVI: ${err.message}`, "error");
@@ -232,15 +304,7 @@ function actualizarIndicadoresTulpaDOM() {
 }
 
 function sincronizarTablaTorrentsDOM(torrents) {
-  const tableComponent = document.querySelector("nanflix-torrents-table");
-  if (tableComponent) {
-    if (typeof tableComponent.renderizar === "function") {
-      tableComponent.renderizar(torrents);
-    } else if (typeof tableComponent.renderTorrents === "function") {
-      tableComponent.renderTorrents(torrents);
-    }
-  }
-
+  // Evita doble renderizado: torrents-table.js escucha "ptqvi:torrents-updated"
   document.dispatchEvent(
     new CustomEvent("ptqvi:torrents-updated", { detail: { torrents } })
   );
@@ -266,6 +330,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       sincronizarConDemonioPtqvi();
     }
   }, 3000);
+});
+
+document.addEventListener("ptqvi:torrent-selected", (e) => {
+  const { infoHash, tab } = e.detail || {};
+  if (infoHash) {
+    seleccionarTorrent(infoHash, tab || null);
+  }
 });
 
 document.addEventListener("visibilitychange", () => {
@@ -453,6 +524,8 @@ function registrarHandshakeLog(msg, tipo = "info") {
 // Exposición global limpia
 window.ptqviApiRequest = ptqviApiRequest;
 window.sincronizarConDemonioPtqvi = sincronizarConDemonioPtqvi;
+window.seleccionarTorrent = seleccionarTorrent;
+window.cambiarTabDetalle = cambiarTabDetalle;
 window.registrarTransaccionP2P = registrarTransaccionP2P;
 window.actualizarMetricasLiquidacion = actualizarMetricasLiquidacion;
 window.registrarHandshakeLog = registrarHandshakeLog;

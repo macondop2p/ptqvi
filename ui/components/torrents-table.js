@@ -27,6 +27,7 @@ class NanflixTorrentsTable extends HTMLElement {
                 <th scope="col" class="p-2.5">Ganancia/Pieza</th>
                 <th scope="col" class="p-2.5">Ganancias Est.</th>
                 <th scope="col" class="p-2.5">Saldo Wallet</th>
+                <th scope="col" class="p-2.5 text-right">Acciones</th>
               </tr>
             </thead>
             <tbody id="torrents-table-body" class="font-mono"></tbody>
@@ -49,17 +50,42 @@ class NanflixTorrentsTable extends HTMLElement {
     const tbody = this.querySelector("#torrents-table-body");
     if (!tbody) return;
 
-    // Delegación de clic: copiar magnet o seleccionar bobina
+    // Delegación de clic izquierdo: copiar magnet, abrir menú contextual o seleccionar bobina
     tbody.addEventListener("click", async (e) => {
       const copyBtn = e.target.closest("[data-copy-magnet]");
       if (copyBtn) {
         e.stopPropagation();
         const magnet = copyBtn.getAttribute("data-copy-magnet") || "";
-        if (magnet && navigator.clipboard?.writeText) {
+        if (magnet) {
           try {
-            await navigator.clipboard.writeText(magnet);
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(magnet);
+            } else {
+              const helper = document.createElement("textarea");
+              helper.value = magnet;
+              helper.setAttribute("readonly", "");
+              helper.style.position = "fixed";
+              helper.style.opacity = "0";
+              document.body.appendChild(helper);
+              helper.select();
+              document.execCommand("copy");
+              helper.remove();
+            }
             window.registrarHandshakeLog?.("📋 Magnet Link copiado al portapapeles.", "exito");
-          } catch (_) {}
+          } catch {
+            window.registrarHandshakeLog?.("⚠️ No se pudo copiar el Magnet Link.", "error");
+          }
+        }
+        return;
+      }
+
+      const menuBtn = e.target.closest("[data-context-trigger]");
+      if (menuBtn) {
+        const infoHash = menuBtn.getAttribute("data-context-trigger") || "";
+        this._seleccionarFila(infoHash, false);
+        // opciones-der.js intercepta [data-context-trigger] en document; respaldo directo si no está cargado
+        if (typeof window.mostrarContextMenu === "function") {
+          window.mostrarContextMenu(e, infoHash);
         }
         return;
       }
@@ -67,50 +93,91 @@ class NanflixTorrentsTable extends HTMLElement {
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
       const infoHash = row.getAttribute("data-infohash");
-      this._seleccionarFila(infoHash);
+      this._seleccionarFila(infoHash, true);
     });
 
-    // Soporte de teclado (Enter / Espacio) sobre fila enfocada
+    // Soporte de teclado (Enter / Espacio / Shift+F10 / ContextMenu) sobre fila enfocada
     tbody.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
-      e.preventDefault();
-      this._seleccionarFila(row.getAttribute("data-infohash"));
+      const infoHash = row.getAttribute("data-infohash");
+
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        this._seleccionarFila(infoHash, true);
+      } else if ((e.shiftKey && e.key === "F10") || e.key === "ContextMenu") {
+        e.preventDefault();
+        this._seleccionarFila(infoHash, false);
+        if (typeof window.mostrarContextMenu === "function") {
+          const rect = row.getBoundingClientRect();
+          window.mostrarContextMenu(
+            {
+              preventDefault() {},
+              stopPropagation() {},
+              clientX: Math.round(rect.left + 80),
+              clientY: Math.round(rect.bottom)
+            },
+            infoHash
+          );
+        }
+      }
     });
 
-    // Menú contextual derecho si existe opciones-der.js
+    // Selección visual al abrir menú contextual (delegado en opciones-der.js a nivel document)
     tbody.addEventListener("contextmenu", (e) => {
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
       const infoHash = row.getAttribute("data-infohash");
-      this._seleccionarFila(infoHash);
-
-      if (typeof window.abrirMenuContextualTorrent === "function") {
-        e.preventDefault();
-        window.abrirMenuContextualTorrent(e, infoHash);
-      }
+      this._seleccionarFila(infoHash, false);
     });
   }
 
-  _seleccionarFila(infoHash) {
+  _seleccionarFila(infoHash, shouldReRender = true) {
     if (!infoHash) return;
+    const normalized = String(infoHash).trim().toLowerCase();
+
     if (window.appState) {
-      window.appState.selectedInfoHash = infoHash;
+      window.appState.selectedInfoHash = normalized;
     }
 
     if (typeof window.seleccionarTorrent === "function") {
-      window.seleccionarTorrent(infoHash);
+      window.seleccionarTorrent(normalized);
     }
 
-    this.renderizar();
+    document.dispatchEvent(
+      new CustomEvent("ptqvi:torrent-selected", {
+        detail: { infoHash: normalized }
+      })
+    );
+
+    if (shouldReRender) {
+      this.renderizar();
+    }
   }
 
-  _formatearVelocidad(bytesPerSec) {
-    const val = Number(bytesPerSec) || 0;
-    if (val >= 1048576) return `${(val / 1048576).toFixed(2)} MB/s`;
-    if (val >= 1024) return `${(val / 1024).toFixed(1)} KB/s`;
-    return `${Math.round(val)} B/s`;
+  _normalizarPorcentaje(torrent) {
+    if (torrent.done === true) return 100;
+    const raw = Number(torrent.progress);
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    // Soporta tanto escala 0..100 (API PTQVI) como escala legacy 0..1
+    const pct = raw <= 1 && !torrent.done ? raw * 100 : raw;
+    return Math.min(100, Math.max(0, pct));
+  }
+
+  _formatearVelocidadDesdeTorrent(torrent, direction) {
+    const kbVal =
+      direction === "down" ? Number(torrent.downloadSpeedKB) : Number(torrent.uploadSpeedKB);
+    if (Number.isFinite(kbVal)) {
+      if (kbVal >= 1024) return `${(kbVal / 1024).toFixed(2)} MB/s`;
+      if (kbVal >= 1) return `${kbVal.toFixed(1)} KB/s`;
+      return `${Math.round(kbVal * 1024)} B/s`;
+    }
+
+    const bytesPerSec =
+      direction === "down" ? Number(torrent.downloadSpeed) || 0 : Number(torrent.uploadSpeed) || 0;
+    if (bytesPerSec >= 1048576) return `${(bytesPerSec / 1048576).toFixed(2)} MB/s`;
+    if (bytesPerSec >= 1024) return `${(bytesPerSec / 1024).toFixed(1)} KB/s`;
+    return `${Math.round(bytesPerSec)} B/s`;
   }
 
   renderizar(torrentsOverride, filterOverride) {
@@ -124,17 +191,21 @@ class NanflixTorrentsTable extends HTMLElement {
       : [];
 
     const activeFilter = filterOverride || window.appState?.currentFilter || "todos";
-    const selectedHash = window.appState?.selectedInfoHash || "";
+    const selectedHash = String(window.appState?.selectedInfoHash || "").toLowerCase();
     const tarifaPieza = Number(window.appState?.precioPorPiezaXNO) || 0.00001;
     const saldoGlobal = Number(window.appState?.saldoWallet) || 0;
 
     const filtrados = allTorrents.filter((t) => {
-      const progress = Number(t.progress) || 0;
-      const uploaded = Number(t.uploadedBytes || t.uploaded || 0);
+      const pct = this._normalizarPorcentaje(t);
+      const isDone = Boolean(t.done) || pct >= 100;
+      const uploadedChunks =
+        Number(t.uploadedChunks16KB) ||
+        Math.round((Number(t.uploadedBytes || t.uploaded || 0)) / 16384);
       const role = String(t.role || "").toUpperCase();
 
-      if (activeFilter === "descargando") return progress < 1;
-      if (activeFilter === "sembrando") return progress >= 1 || uploaded > 0;
+      if (activeFilter === "descargando") return !isDone;
+      if (activeFilter === "sembrando") return isDone || uploadedChunks > 0;
+      if (activeFilter === "pausados") return Boolean(t.paused);
       if (activeFilter === "manifiestos") return role === "CATALOG_MANIFEST";
       return true;
     });
@@ -144,7 +215,7 @@ class NanflixTorrentsTable extends HTMLElement {
     if (filtrados.length === 0) {
       const emptyTr = document.createElement("tr");
       const emptyTd = document.createElement("td");
-      emptyTd.colSpan = 10;
+      emptyTd.colSpan = 11;
       emptyTd.className = "p-4 text-center text-slate-400";
       emptyTd.textContent =
         allTorrents.length === 0
@@ -158,19 +229,22 @@ class NanflixTorrentsTable extends HTMLElement {
     const fragment = document.createDocumentFragment();
 
     filtrados.forEach((t) => {
-      const infoHash = String(t.infoHash || "");
+      const infoHash = String(t.infoHash || "").toLowerCase();
       const isSelected = Boolean(selectedHash && selectedHash === infoHash);
-      const progress = Math.min(1, Math.max(0, Number(t.progress) || 0));
-      const pct = (progress * 100).toFixed(1);
-      const isSeeding = progress >= 1;
+      const pctNum = this._normalizarPorcentaje(t);
+      const pctText = pctNum.toFixed(1);
+      const isPaused = Boolean(t.paused);
+      const isSeeding = Boolean(t.done) || pctNum >= 100;
       const isManifest = String(t.role || "").toUpperCase() === "CATALOG_MANIFEST";
 
-      const uploadedBytes = Number(t.uploadedBytes || t.uploaded || 0);
-      const uploadedPieces16KB = uploadedBytes / 16384;
+      const uploadedChunks16KB = Number.isFinite(Number(t.uploadedChunks16KB))
+        ? Number(t.uploadedChunks16KB)
+        : (Number(t.uploadedBytes || t.uploaded || 0)) / 16384;
+
       const gananciaEstXNO =
         typeof t.estimatedEarningsXNO === "number"
           ? t.estimatedEarningsXNO
-          : uploadedPieces16KB * tarifaPieza;
+          : uploadedChunks16KB * tarifaPieza;
 
       const tr = document.createElement("tr");
       tr.setAttribute("data-infohash", infoHash);
@@ -182,10 +256,16 @@ class NanflixTorrentsTable extends HTMLElement {
 
       // 1. Estado
       const tdEstado = document.createElement("td");
-      tdEstado.className = isSeeding
-        ? "p-2.5 text-emerald-400 font-bold"
-        : "p-2.5 text-cyan-400 font-bold";
-      tdEstado.textContent = isSeeding ? "⬆️ Sembrando" : "⬇️ Bajando";
+      if (isPaused) {
+        tdEstado.className = "p-2.5 text-amber-400 font-bold";
+        tdEstado.textContent = "⏸️ Pausada";
+      } else if (isSeeding) {
+        tdEstado.className = "p-2.5 text-emerald-400 font-bold";
+        tdEstado.textContent = "⬆️ Sembrando";
+      } else {
+        tdEstado.className = "p-2.5 text-cyan-400 font-bold";
+        tdEstado.textContent = "⬇️ Bajando";
+      }
 
       // 2. Nombre / InfoHash + Botón copiar Magnet
       const tdNombre = document.createElement("td");
@@ -210,7 +290,9 @@ class NanflixTorrentsTable extends HTMLElement {
         copyBtn.type = "button";
         copyBtn.setAttribute("data-copy-magnet", String(t.magnetURI));
         copyBtn.title = "Copiar Magnet Link";
-        copyBtn.className = "bg-slate-800 hover:bg-slate-700 text-cyan-400 px-1.5 py-0.5 rounded border border-slate-700/80";
+        copyBtn.setAttribute("aria-label", "Copiar Magnet Link");
+        copyBtn.className =
+          "bg-slate-800 hover:bg-slate-700 text-cyan-400 px-1.5 py-0.5 rounded border border-slate-700/80";
         copyBtn.textContent = "📋";
         titleRow.appendChild(copyBtn);
       }
@@ -225,7 +307,7 @@ class NanflixTorrentsTable extends HTMLElement {
       // 3. Progreso
       const tdProgreso = document.createElement("td");
       tdProgreso.className = "p-2.5 text-slate-200";
-      tdProgreso.textContent = `${pct}%`;
+      tdProgreso.textContent = `${pctText}%`;
 
       // 4. Peers
       const tdPeers = document.createElement("td");
@@ -236,12 +318,12 @@ class NanflixTorrentsTable extends HTMLElement {
       // 5. Vel. Bajada
       const tdDown = document.createElement("td");
       tdDown.className = "p-2.5 text-slate-300";
-      tdDown.textContent = this._formatearVelocidad(t.downloadSpeed);
+      tdDown.textContent = this._formatearVelocidadDesdeTorrent(t, "down");
 
       // 6. Vel. Subida
       const tdUp = document.createElement("td");
       tdUp.className = "p-2.5 text-emerald-400";
-      tdUp.textContent = this._formatearVelocidad(t.uploadSpeed);
+      tdUp.textContent = this._formatearVelocidadDesdeTorrent(t, "up");
 
       // 7. Gasto / Pieza (16 KB)
       const tdGastoPieza = document.createElement("td");
@@ -263,6 +345,20 @@ class NanflixTorrentsTable extends HTMLElement {
       tdSaldo.className = "p-2.5 text-cyan-400";
       tdSaldo.textContent = `${saldoGlobal.toFixed(4)} XNO`;
 
+      // 11. Botón de menú contextual (soporte táctil y accesibilidad)
+      const tdAcciones = document.createElement("td");
+      tdAcciones.className = "p-2.5 text-right";
+
+      const actionBtn = document.createElement("button");
+      actionBtn.type = "button";
+      actionBtn.setAttribute("data-context-trigger", infoHash);
+      actionBtn.title = "Opciones de bobina";
+      actionBtn.setAttribute("aria-label", `Opciones para ${t.name || infoHash}`);
+      actionBtn.className =
+        "bg-slate-800 hover:bg-slate-700 text-slate-200 px-2 py-1 rounded border border-slate-700/80 font-bold";
+      actionBtn.textContent = "⋮";
+      tdAcciones.appendChild(actionBtn);
+
       tr.appendChild(tdEstado);
       tr.appendChild(tdNombre);
       tr.appendChild(tdProgreso);
@@ -273,6 +369,7 @@ class NanflixTorrentsTable extends HTMLElement {
       tr.appendChild(tdGananciaPieza);
       tr.appendChild(tdGananciaEst);
       tr.appendChild(tdSaldo);
+      tr.appendChild(tdAcciones);
 
       fragment.appendChild(tr);
     });
@@ -281,7 +378,9 @@ class NanflixTorrentsTable extends HTMLElement {
   }
 }
 
-customElements.define("nanflix-torrents-table", NanflixTorrentsTable);
+if (!customElements.get("nanflix-torrents-table")) {
+  customElements.define("nanflix-torrents-table", NanflixTorrentsTable);
+}
 
 // Helper global compatible con app.js y sidebar-filters.js
 window.renderizarTablaTorrents = function () {

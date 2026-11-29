@@ -8,9 +8,17 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as nanocurrency from "nanocurrency";
+import {
+  deriveNanoAccount,
+  isStrictNanoAddress,
+  normalizeNanoAddress
+} from "./wallet.js";
 
 const ZERO_FRONTIER = "0000000000000000000000000000000000000000000000000000000000000000";
 const DEFAULT_REPRESENTATIVE = "nano_1natrium1o3z5519ifou7xii8crpxpk8y65qmkih8e8bpsjri651oza8imdd";
+const HEX_64_REGEX = /^[0-9A-F]{64}$/;
+const MAX_TRACKED_RECEIVES = 5000;
+const LOGICAL_RPC_ERROR_REGEX = /account not found|bad account|invalid block|insufficient balance|unreceivable|old block/i;
 
 /**
  * Convierte un monto decimal XNO (string o number) a BigInt RAW exacto (1 XNO = 10^30 RAW).
@@ -45,42 +53,44 @@ export function rawToXnoNumber(rawStr, decimals = 6) {
 }
 
 /**
- * Cifra y guarda una semilla Nano (64 hex) en disco usando AES-256-GCM + PBKDF2 (Node crypto).
+ * Cifra y guarda una semilla Nano (64 hex) en disco usando AES-256-GCM + PBKDF2 de forma atómica.
  */
 export function saveEncryptedKeystore(keystorePath, seedHex, passphrase) {
   const cleanSeed = String(seedHex || "").trim().toUpperCase();
-  if (!/^[0-9A-F]{64}$/.test(cleanSeed)) {
+  if (!HEX_64_REGEX.test(cleanSeed)) {
     throw new Error("La semilla Nano para el keystore del nodo debe tener 64 caracteres hexadecimales.");
   }
-  if (!passphrase || passphrase.length < 8) {
+  if (!passphrase || String(passphrase).length < 8) {
     throw new Error("La contraseña del keystore debe tener al menos 8 caracteres.");
   }
 
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
-  const key = crypto.pbkdf2Sync(passphrase, salt, 100000, 32, "sha256");
+  const key = crypto.pbkdf2Sync(String(passphrase), salt, 100000, 32, "sha256");
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
 
   const encrypted = Buffer.concat([cipher.update(cleanSeed, "utf-8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
 
-  fs.mkdirSync(path.dirname(keystorePath), { recursive: true });
-  fs.writeFileSync(
-    keystorePath,
-    JSON.stringify(
-      {
-        version: 1,
-        cipher: "aes-256-gcm",
-        salt: salt.toString("hex"),
-        iv: iv.toString("hex"),
-        authTag: authTag.toString("hex"),
-        ciphertext: encrypted.toString("hex")
-      },
-      null,
-      2
-    ),
-    { mode: 0o600 }
+  const dir = path.dirname(keystorePath);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const tmpPath = `${keystorePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const serialized = JSON.stringify(
+    {
+      version: 1,
+      cipher: "aes-256-gcm",
+      salt: salt.toString("hex"),
+      iv: iv.toString("hex"),
+      authTag: authTag.toString("hex"),
+      ciphertext: encrypted.toString("hex")
+    },
+    null,
+    2
   );
+
+  fs.writeFileSync(tmpPath, serialized, { encoding: "utf-8", mode: 0o600 });
+  fs.renameSync(tmpPath, keystorePath);
 }
 
 /**
@@ -88,7 +98,7 @@ export function saveEncryptedKeystore(keystorePath, seedHex, passphrase) {
  */
 export function loadNodeSeed({ keystorePath, passphrase = "" } = {}) {
   const envSeed = String(process.env.PTQVI_NANO_SEED || "").trim().toUpperCase();
-  if (/^[0-9A-F]{64}$/.test(envSeed)) {
+  if (HEX_64_REGEX.test(envSeed)) {
     return envSeed;
   }
 
@@ -96,18 +106,19 @@ export function loadNodeSeed({ keystorePath, passphrase = "" } = {}) {
     throw new Error("No se encontró semilla Nano en PTQVI_NANO_SEED ni en el keystore del nodo.");
   }
 
-  const payload = JSON.parse(fs.readFileSync(keystorePath, "utf-8"));
+  const rawJson = fs.readFileSync(keystorePath, "utf-8").replace(/^\uFEFF/, "");
+  const payload = JSON.parse(rawJson);
   const salt = Buffer.from(payload.salt, "hex");
   const iv = Buffer.from(payload.iv, "hex");
   const authTag = Buffer.from(payload.authTag, "hex");
   const ciphertext = Buffer.from(payload.ciphertext, "hex");
 
-  const key = crypto.pbkdf2Sync(passphrase, salt, 100000, 32, "sha256");
+  const key = crypto.pbkdf2Sync(String(passphrase), salt, 100000, 32, "sha256");
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
   decipher.setAuthTag(authTag);
 
   const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf-8");
-  if (!/^[0-9A-F]{64}$/.test(decrypted)) {
+  if (!HEX_64_REGEX.test(decrypted)) {
     throw new Error("Keystore corrupto o passphrase incorrecta.");
   }
   return decrypted;
@@ -119,41 +130,60 @@ export function loadNodeSeed({ keystorePath, passphrase = "" } = {}) {
 export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) {
   const events = new EventEmitter();
   const keystorePath = path.resolve(dataDir, "nano-keystore.json");
+  const accountIndex = Number.isInteger(config?.nano?.accountIndex) ? config.nano.accountIndex : 0;
 
-  const rpcEndpoints = [
-    config?.nano?.rpcUrl || "http://127.0.0.1:7076",
-    "https://rpc.nano.to",
-    "https://mynano.ninja/api/node"
-  ].filter(Boolean);
+  const fallbackEndpoints = config?.nano?.disablePublicFallback
+    ? []
+    : ["https://rpc.nano.to", "https://mynano.ninja/api/node"];
+
+  const rpcEndpoints = Array.from(
+    new Set(
+      [
+        config?.nano?.rpcUrl || "http://127.0.0.1:7076",
+        ...fallbackEndpoints
+      ]
+        .map((u) => String(u || "").trim())
+        .filter(Boolean)
+    )
+  );
 
   const apiKey = process.env.PTQVI_NANO_RPC_KEY || config?.nano?.apiKey || "";
   const passphrase = process.env.PTQVI_KEYSTORE_PASS || config?.nano?.passphrase || "";
+  const rpcTimeoutMs = Number(config?.nano?.rpcTimeoutMs) || 10000;
 
   let txQueue = Promise.resolve();
   const processedReceiveHashes = new Set();
   let pocketPollTimer = null;
 
-  function deriveAccountFromSeed(seedHex, index = 0) {
-    const secretKey = nanocurrency.deriveSecretKey(seedHex, index);
-    const publicKey = nanocurrency.derivePublicKey(secretKey);
-    const address = nanocurrency.deriveAddress(publicKey, { useNanoPrefix: true });
-    return { secretKey, publicKey, address };
+  function rememberReceiveHash(hash) {
+    if (processedReceiveHashes.size >= MAX_TRACKED_RECEIVES) {
+      const oldest = processedReceiveHashes.values().next().value;
+      if (oldest) processedReceiveHashes.delete(oldest);
+    }
+    processedReceiveHashes.add(hash);
   }
 
   function getActiveWalletAddress() {
-    if (config?.nano?.nodeWalletAddress && nanocurrency.checkAddress(config.nano.nodeWalletAddress)) {
-      return config.nano.nodeWalletAddress;
-    }
+    const configured = normalizeNanoAddress(config?.nano?.nodeWalletAddress);
+    const hasValidConfig = isStrictNanoAddress(configured);
+
     try {
       const seed = loadNodeSeed({ keystorePath, passphrase });
-      return deriveAccountFromSeed(seed, 0).address;
+      const derived = deriveNanoAccount(seed, accountIndex).address;
+      if (hasValidConfig && configured !== derived) {
+        console.warn(
+          `[PTQVI NANO] config.nano.nodeWalletAddress (${configured}) difiere del keystore (${derived}). Se usa el keystore.`
+        );
+      }
+      return derived;
     } catch {
-      return "";
+      return hasValidConfig ? configured : "";
     }
   }
 
   /**
-   * Ejecuta una llamada RPC con fallback automático entre nodo local (7076) y nodos públicos.
+   * Ejecuta una llamada RPC con fallback automático entre nodo local (7076) y nodos públicos,
+   * deteniendo el fallback ante errores lógicos del protocolo Nano (ej. "Account not found").
    */
   async function callRpc(action, params = {}) {
     let lastError = null;
@@ -171,19 +201,26 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
             ...(apiKey ? { key: apiKey } : {}),
             ...params
           }),
-          signal: AbortSignal.timeout(10000)
+          signal: AbortSignal.timeout(rpcTimeoutMs)
         });
 
         if (!res.ok) throw new Error(`HTTP ${res.status} en ${endpoint}`);
         const data = await res.json();
-        if (data.error) throw new Error(data.error);
+        if (data.error) {
+          const rpcErr = new Error(data.error);
+          if (LOGICAL_RPC_ERROR_REGEX.test(data.error)) {
+            rpcErr.isLogicalRpcError = true;
+          }
+          throw rpcErr;
+        }
         return data;
       } catch (err) {
         lastError = err;
+        if (err?.isLogicalRpcError) break;
       }
     }
 
-    throw new Error(`Fallo en todos los nodos RPC Nano (${action}): ${lastError?.message}`);
+    throw new Error(`Fallo en nodos RPC Nano (${action}): ${lastError?.message}`);
   }
 
   /**
@@ -191,8 +228,8 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
    */
   function sendNano(toAddress, amountXno) {
     const task = async () => {
-      const recipient = String(toAddress || "").trim().toLowerCase();
-      if (!nanocurrency.checkAddress(recipient)) {
+      const recipient = normalizeNanoAddress(toAddress);
+      if (!isStrictNanoAddress(recipient)) {
         throw new Error(`Dirección Nano destino inválida: ${recipient}`);
       }
 
@@ -202,7 +239,11 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       }
 
       const seed = loadNodeSeed({ keystorePath, passphrase });
-      const { secretKey, address: fromAddress } = deriveAccountFromSeed(seed, 0);
+      const { secretKey, address: fromAddress } = deriveNanoAccount(seed, accountIndex);
+
+      if (recipient === fromAddress) {
+        throw new Error("No se permite auto-envío de XNO a la misma cuenta del nodo.");
+      }
 
       const accountInfo = await callRpc("account_info", {
         account: fromAddress,
@@ -270,7 +311,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
    */
   async function verifyOnChainReceipt(txHash, expectedRecipient = "") {
     const cleanHash = String(txHash || "").trim().toUpperCase();
-    if (!/^[0-9A-F]{64}$/.test(cleanHash)) {
+    if (!HEX_64_REGEX.test(cleanHash)) {
       return { verified: false, amountXno: 0 };
     }
 
@@ -281,12 +322,13 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       }
 
       const subtype = info.subtype || info.contents?.subtype;
-      const linkAccount = String(info.contents?.link_as_account || "").toLowerCase();
+      const linkAccount = normalizeNanoAddress(info.contents?.link_as_account);
+      const expectedNorm = normalizeNanoAddress(expectedRecipient);
 
       if (subtype !== "send") {
         return { verified: false, amountXno: 0 };
       }
-      if (expectedRecipient && linkAccount !== expectedRecipient.toLowerCase()) {
+      if (expectedNorm && linkAccount !== expectedNorm) {
         return { verified: false, amountXno: 0 };
       }
 
@@ -300,32 +342,42 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   }
 
   /**
-   * Embolsa (receive) un bloque pendiente específico de forma serializada.
+   * Embolsa (receive/open) un bloque pendiente específico de forma serializada.
    */
   function pocketPendingBlock(sendHash, amountRaw) {
     const cleanHash = String(sendHash || "").trim().toUpperCase();
-    if (!cleanHash || processedReceiveHashes.has(cleanHash)) return txQueue;
-    processedReceiveHashes.add(cleanHash);
+    if (!HEX_64_REGEX.test(cleanHash) || processedReceiveHashes.has(cleanHash)) {
+      return txQueue;
+    }
+    rememberReceiveHash(cleanHash);
 
     const task = async () => {
       try {
+        const amountBig = BigInt(String(amountRaw || "0"));
+        if (amountBig <= 0n) return null;
+
         const seed = loadNodeSeed({ keystorePath, passphrase });
-        const { secretKey, publicKey, address } = deriveAccountFromSeed(seed, 0);
+        const { secretKey, publicKey, address } = deriveNanoAccount(seed, accountIndex);
 
         let accountInfo = null;
         let isOpenBlock = false;
         try {
           accountInfo = await callRpc("account_info", { account: address, representative: true });
-        } catch {
-          isOpenBlock = true;
+        } catch (accErr) {
+          if (/account not found/i.test(accErr?.message || "")) {
+            isOpenBlock = true;
+          } else {
+            throw accErr;
+          }
         }
 
         const previous = isOpenBlock ? ZERO_FRONTIER : accountInfo.frontier;
         const currentBalance = isOpenBlock ? 0n : BigInt(accountInfo.balance || "0");
-        const newBalance = (currentBalance + BigInt(amountRaw)).toString();
-        const representative = (!isOpenBlock && accountInfo.representative)
-          ? accountInfo.representative
-          : DEFAULT_REPRESENTATIVE;
+        const newBalance = (currentBalance + amountBig).toString();
+        const representative =
+          !isOpenBlock && accountInfo.representative
+            ? accountInfo.representative
+            : DEFAULT_REPRESENTATIVE;
 
         const powTarget = isOpenBlock ? publicKey : previous;
         const workResp = await callRpc("work_generate", { hash: powTarget });
@@ -346,7 +398,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         });
 
         const receiveHash = processResp?.hash || hash;
-        const amountXno = rawToXnoNumber(amountRaw, 6);
+        const amountXno = rawToXnoNumber(amountBig, 6);
         events.emit("tx:received", { receiveHash, sendHash: cleanHash, address, amountXno });
         return receiveHash;
       } catch (err) {
@@ -378,11 +430,13 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       if (!blocks || typeof blocks !== "object" || Array.isArray(blocks)) return 0;
 
       const entries = Object.entries(blocks);
+      let pocketed = 0;
       for (const [sendHash, info] of entries) {
         const amountRaw = typeof info === "object" ? info.amount : info;
-        await pocketPendingBlock(sendHash, amountRaw);
+        const resHash = await pocketPendingBlock(sendHash, amountRaw);
+        if (resHash) pocketed++;
       }
-      return entries.length;
+      return pocketed;
     } catch {
       return 0;
     }
@@ -390,8 +444,11 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
 
   function startAutoPocket(intervalMs = 30000) {
     stopAutoPocket();
-    sweepReceivableBlocks();
-    pocketPollTimer = setInterval(sweepReceivableBlocks, intervalMs);
+    sweepReceivableBlocks().catch(() => {});
+    pocketPollTimer = setInterval(() => {
+      sweepReceivableBlocks().catch(() => {});
+    }, intervalMs);
+    pocketPollTimer.unref?.();
   }
 
   function stopAutoPocket() {

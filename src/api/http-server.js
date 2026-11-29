@@ -1,11 +1,12 @@
 /* ========================================================================
-   PTQVI NODE — SERVIDOR API REST Y INTERFAZ WEB DE LA TULPA (PUERTO 9000)
+   PTQVI NODE — SERVIDOR API REST E INTERFAZ WEB DE LA TULPA (PUERTO 9000)
    ubicacion: src/api/http-server.js
    ======================================================================== */
 
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -27,10 +28,12 @@ const MIME_TYPES = {
 };
 
 function sendJson(res, statusCode, payload) {
+  if (res.headersSent) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(body)
+    "Content-Length": Buffer.byteLength(body),
+    "X-Content-Type-Options": "nosniff"
   });
   res.end(body);
 }
@@ -63,10 +66,17 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   });
 }
 
+function sanitizeUploadFilename(rawName) {
+  const base = path.basename(String(rawName || "").trim());
+  const cleaned = base.replace(/[^\w.\-() ]+/g, "_").trim();
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : `rollo_${Date.now()}.bin`;
+}
+
 /**
- * Parser ligero de multipart/form-data sin dependencias externas para /api/upload-seed.
+ * Parser streaming de multipart/form-data sin dependencias externas.
+ * Escribe el archivo directamente en disco con backpressure real (O(1) de RAM).
  */
-function parseMultipartUpload(req, targetDir, maxBytes = 512 * 1024 * 1024) {
+function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const contentType = req.headers["content-type"] || "";
     const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
@@ -74,81 +84,230 @@ function parseMultipartUpload(req, targetDir, maxBytes = 512 * 1024 * 1024) {
       return reject(new Error("Encabezado Content-Type multipart/form-data inválido."));
     }
 
-    const boundary = `--${boundaryMatch[1] || boundaryMatch[2]}`;
-    const boundaryBuf = Buffer.from(boundary);
-    const chunks = [];
+    const boundaryStr = `--${boundaryMatch[1] || boundaryMatch[2]}`;
+    const boundaryBuf = Buffer.from(boundaryStr);
+    const nextBoundaryBuf = Buffer.from(`\r\n${boundaryStr}`);
+    const headerSepBuf = Buffer.from("\r\n\r\n");
+
+    const fields = {};
+    let savedFile = null;
+    let activeFileStream = null;
+    let activeFieldName = "";
+    let activeFieldChunks = [];
+    let activeFieldBytes = 0;
+    let state = "PREAMBLE"; // PREAMBLE | HEADERS | BODY | DONE
+    let carry = Buffer.alloc(0);
     let totalBytes = 0;
+    let settled = false;
 
-    req.on("data", (chunk) => {
-      totalBytes += chunk.length;
-      if (totalBytes > maxBytes) {
-        req.destroy();
-        reject(new Error("El archivo subido supera el límite permitido (512 MB)."));
-        return;
+    const cleanupPartialFile = () => {
+      if (activeFileStream) {
+        try {
+          activeFileStream.destroy();
+        } catch {}
+        activeFileStream = null;
       }
-      chunks.push(chunk);
-    });
+      if (savedFile?.savedPath && fs.existsSync(savedFile.savedPath)) {
+        try {
+          fs.unlinkSync(savedFile.savedPath);
+        } catch {}
+      }
+    };
 
-    req.on("end", () => {
-      try {
-        const fullBuffer = Buffer.concat(chunks);
-        chunks.length = 0;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupPartialFile();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
 
-        const fields = {};
-        let savedFile = null;
+    const writeWithBackpressure = async (stream, chunk) => {
+      if (!stream.write(chunk)) {
+        req.pause();
+        await new Promise((res) => stream.once("drain", res));
+        if (!settled && !req.destroyed) req.resume();
+      }
+    };
 
-        let pos = fullBuffer.indexOf(boundaryBuf);
-        while (pos !== -1) {
-          const nextPos = fullBuffer.indexOf(boundaryBuf, pos + boundaryBuf.length);
-          if (nextPos === -1) break;
+    const closeCurrentPart = () => {
+      if (activeFileStream) {
+        const streamToClose = activeFileStream;
+        activeFileStream = null;
+        return new Promise((res) => streamToClose.end(res));
+      }
+      if (activeFieldName) {
+        fields[activeFieldName] = Buffer.concat(activeFieldChunks).toString("utf-8").trim();
+        activeFieldName = "";
+        activeFieldChunks = [];
+        activeFieldBytes = 0;
+      }
+      return Promise.resolve();
+    };
 
-          const partStart = pos + boundaryBuf.length + 2;
-          const partEnd = nextPos - 2;
-          if (partEnd <= partStart) {
-            pos = nextPos;
-            continue;
+    const processBuffer = async () => {
+      while (carry.length > 0 && state !== "DONE" && !settled) {
+        if (state === "PREAMBLE") {
+          const idx = carry.indexOf(boundaryBuf);
+          if (idx === -1) {
+            if (carry.length > boundaryBuf.length) {
+              carry = carry.subarray(carry.length - boundaryBuf.length);
+            }
+            break;
           }
+          const after = idx + boundaryBuf.length;
+          if (carry.length < after + 2) break;
 
-          const partBuf = fullBuffer.subarray(partStart, partEnd);
-          const headerEnd = partBuf.indexOf(Buffer.from("\r\n\r\n"));
+          if (carry[after] === 45 && carry[after + 1] === 45) {
+            state = "DONE";
+            carry = Buffer.alloc(0);
+            break;
+          }
+          if (carry[after] === 13 && carry[after + 1] === 10) {
+            carry = carry.subarray(after + 2);
+            state = "HEADERS";
+          } else {
+            carry = carry.subarray(after);
+          }
+        } else if (state === "HEADERS") {
+          const headerEnd = carry.indexOf(headerSepBuf);
           if (headerEnd === -1) {
-            pos = nextPos;
-            continue;
+            if (carry.length > 65536) {
+              throw new Error("Cabeceras de parte multipart demasiado grandes.");
+            }
+            break;
           }
 
-          const headersText = partBuf.subarray(0, headerEnd).toString("utf-8");
-          const bodyBuf = partBuf.subarray(headerEnd + 4);
+          const headersText = carry.subarray(0, headerEnd).toString("utf-8");
+          carry = carry.subarray(headerEnd + 4);
 
           const nameMatch = headersText.match(/name="([^"]+)"/i);
           const filenameMatch = headersText.match(/filename="([^"]*)"/i);
           const fieldName = nameMatch ? nameMatch[1] : "";
 
           if (filenameMatch && filenameMatch[1]) {
-            const safeFilename = path.basename(filenameMatch[1]).replace(/[^\w.\-() ]+/g, "_");
+            const safeFilename = sanitizeUploadFilename(filenameMatch[1]);
             fs.mkdirSync(targetDir, { recursive: true });
             const destPath = path.join(targetDir, safeFilename);
-            fs.writeFileSync(destPath, bodyBuf);
+            activeFileStream = fs.createWriteStream(destPath);
+            activeFileStream.on("error", fail);
             savedFile = {
               fieldName,
               originalName: filenameMatch[1],
               savedPath: destPath,
-              sizeBytes: bodyBuf.length
+              sizeBytes: 0
             };
-          } else if (fieldName) {
-            fields[fieldName] = bodyBuf.toString("utf-8").trim();
+          } else {
+            activeFieldName = fieldName;
+            activeFieldChunks = [];
+            activeFieldBytes = 0;
           }
 
-          pos = nextPos;
-        }
+          state = "BODY";
+        } else if (state === "BODY") {
+          const bIdx = carry.indexOf(nextBoundaryBuf);
+          if (bIdx !== -1) {
+            const bodyChunk = carry.subarray(0, bIdx);
+            if (bodyChunk.length > 0) {
+              if (activeFileStream) {
+                savedFile.sizeBytes += bodyChunk.length;
+                await writeWithBackpressure(activeFileStream, bodyChunk);
+              } else if (activeFieldName) {
+                activeFieldBytes += bodyChunk.length;
+                if (activeFieldBytes > 1024 * 1024) {
+                  throw new Error("Campo de formulario multipart excede 1 MB.");
+                }
+                activeFieldChunks.push(bodyChunk);
+              }
+            }
 
-        resolve({ fields, file: savedFile });
-      } catch (err) {
-        reject(err);
+            await closeCurrentPart();
+
+            const after = bIdx + nextBoundaryBuf.length;
+            if (carry.length < after + 2) {
+              carry = carry.subarray(bIdx);
+              break;
+            }
+
+            if (carry[after] === 45 && carry[after + 1] === 45) {
+              state = "DONE";
+              carry = Buffer.alloc(0);
+              break;
+            }
+            if (carry[after] === 13 && carry[after + 1] === 10) {
+              carry = carry.subarray(after + 2);
+              state = "HEADERS";
+            } else {
+              carry = carry.subarray(after);
+            }
+          } else {
+            const keepTail = nextBoundaryBuf.length;
+            if (carry.length <= keepTail) break;
+
+            const safeChunk = carry.subarray(0, carry.length - keepTail);
+            carry = carry.subarray(carry.length - keepTail);
+
+            if (activeFileStream) {
+              savedFile.sizeBytes += safeChunk.length;
+              await writeWithBackpressure(activeFileStream, safeChunk);
+            } else if (activeFieldName) {
+              activeFieldBytes += safeChunk.length;
+              if (activeFieldBytes > 1024 * 1024) {
+                throw new Error("Campo de formulario multipart excede 1 MB.");
+              }
+              activeFieldChunks.push(safeChunk);
+            }
+            break;
+          }
+        }
       }
+    };
+
+    let processingChain = Promise.resolve();
+
+    req.on("data", (chunk) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        req.destroy();
+        fail(new Error("El archivo subido supera el límite permitido (2 GB)."));
+        return;
+      }
+
+      processingChain = processingChain
+        .then(async () => {
+          if (settled) return;
+          carry = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+          await processBuffer();
+        })
+        .catch(fail);
     });
 
-    req.on("error", reject);
+    req.on("end", () => {
+      processingChain
+        .then(async () => {
+          if (settled) return;
+          await closeCurrentPart();
+          settled = true;
+          resolve({ fields, file: savedFile });
+        })
+        .catch(fail);
+    });
+
+    req.on("error", fail);
+    req.on("aborted", () => fail(new Error("Subida cancelada por el cliente.")));
+    req.on("close", () => {
+      if (!settled && !req.readableEnded) {
+        fail(new Error("Conexión cerrada antes de completar la subida."));
+      }
+    });
   });
+}
+
+function timingSafeTokenMatch(provided, expected) {
+  const a = Buffer.from(String(provided || ""), "utf-8");
+  const b = Buffer.from(String(expected || ""), "utf-8");
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 /**
@@ -168,6 +327,9 @@ export function startPtqviHttpServer({
   const port = Number(config?.network?.apiHttpPort) || 9000;
   const host = config?.network?.host || "0.0.0.0";
   const adminToken = process.env.PTQVI_ADMIN_TOKEN || config?.network?.adminToken || "";
+  const allowedOrigins = Array.isArray(config?.network?.allowedOrigins)
+    ? config.network.allowedOrigins
+    : [];
   const resolvedUiDir = path.resolve(uiDir || paths.absUi || DEFAULT_UI_DIR);
 
   const startTimeMs = Date.now();
@@ -175,12 +337,13 @@ export function startPtqviHttpServer({
   function applyCorsHeaders(req, res) {
     const origin = req.headers.origin;
     if (origin) {
-      res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Vary", "Origin");
-    } else {
-      res.setHeader("Access-Control-Allow-Origin", "*");
+      const isLocalOrigin = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
+      if (isLocalOrigin || allowedOrigins.includes(origin)) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Vary", "Origin");
+      }
     }
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-PTQVI-Token");
   }
 
@@ -189,7 +352,7 @@ export function startPtqviHttpServer({
     const headerToken =
       req.headers["x-ptqvi-token"] ||
       (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-    return headerToken === adminToken;
+    return timingSafeTokenMatch(headerToken, adminToken);
   }
 
   function serveStaticUi(req, res, pathname) {
@@ -205,7 +368,7 @@ export function startPtqviHttpServer({
     const resolvedPath = path.resolve(resolvedUiDir, relativePath);
 
     // Prevenir Path Traversal fuera de resolvedUiDir
-    if (!resolvedPath.startsWith(resolvedUiDir)) {
+    if (resolvedPath !== resolvedUiDir && !resolvedPath.startsWith(resolvedUiDir + path.sep)) {
       res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Acceso denegado.");
       return;
@@ -213,7 +376,6 @@ export function startPtqviHttpServer({
 
     let targetFile = resolvedPath;
     if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
-      // Si solicita un archivo con extensión (.js, .css, .json, etc.) que no existe, devolver 404 real
       if (path.extname(relativePath)) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(`Recurso estático no encontrado: ${relativePath}`);
@@ -230,14 +392,33 @@ export function startPtqviHttpServer({
 
     const ext = path.extname(targetFile).toLowerCase();
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
-    const content = fs.readFileSync(targetFile);
+    const stat = fs.statSync(targetFile);
 
     res.writeHead(200, {
       "Content-Type": contentType,
-      "Content-Length": content.length,
-      "Cache-Control": "no-cache"
+      "Content-Length": stat.size,
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff"
     });
-    res.end(content);
+
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+
+    fs.createReadStream(targetFile).pipe(res);
+  }
+
+  async function resolveTorrentFromRequest(req) {
+    const body = await readJsonBody(req);
+    const targetId = String(body.infoHash || body.magnetURI || "").trim();
+    if (!targetId) return { body, torrent: null, targetId: "" };
+
+    const torrent = seederEngine.findActiveTorrent
+      ? seederEngine.findActiveTorrent(targetId)
+      : await seederEngine.client?.get?.(targetId);
+
+    return { body, torrent, targetId };
   }
 
   const server = http.createServer(async (req, res) => {
@@ -258,7 +439,6 @@ export function startPtqviHttpServer({
       return;
     }
 
-    // Si no es ruta /api/*, servir interfaz estática de La Tulpa
     if (!pathname.startsWith("/api")) {
       serveStaticUi(req, res, pathname);
       return;
@@ -281,17 +461,23 @@ export function startPtqviHttpServer({
         let nanoHealth = { connected: false, blocksChecked: 0, blocksUnchecked: 0, balanceXno: 0 };
         if (nanoBridge?.callRpc) {
           try {
-            const blockCount = await nanoBridge.callRpc("block_count");
+            const rpcWithTimeout = (method, params = {}) =>
+              Promise.race([
+                nanoBridge.callRpc(method, params),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("RPC timeout")), 1500))
+              ]);
+
+            const blockCount = await rpcWithTimeout("block_count");
             nanoHealth.connected = true;
             nanoHealth.blocksChecked = Number(blockCount.count || 0);
             nanoHealth.blocksUnchecked = Number(blockCount.unchecked || 0);
 
             if (nodeWallet) {
-              const accInfo = await nanoBridge.callRpc("account_info", { account: nodeWallet });
+              const accInfo = await rpcWithTimeout("account_info", { account: nodeWallet });
               nanoHealth.balanceXno = Number((Number(accInfo.balance || 0) / 1e30).toFixed(6));
             }
           } catch {
-            // El nodo RPC aún no responde o la cuenta no tiene bloque open
+            // El nodo RPC aún no responde o excedió 1.5s
           }
         }
 
@@ -355,7 +541,7 @@ export function startPtqviHttpServer({
       /* ------------------------------------------------------------------
          3. VERIFICACIÓN DE TOKEN PARA OPERACIONES DE ESCRITURA
          ------------------------------------------------------------------ */
-      if (req.method !== "GET" && !isAuthorizedMutation(req)) {
+      if (req.method !== "GET" && req.method !== "HEAD" && !isAuthorizedMutation(req)) {
         sendJson(res, 401, { ok: false, error: "Token de administración PTQVI requerido." });
         return;
       }
@@ -376,22 +562,31 @@ export function startPtqviHttpServer({
           return;
         }
 
-        const seeded = await seederEngine.seedLocalFile(file.savedPath, {
-          name: fields.title || fields.name || file.originalName,
-          creatorWallet: fields.creatorWallet || "",
-          role: fields.role || "REEL",
-          copyToStore: false
-        });
+        try {
+          const seeded = await seederEngine.seedLocalFile(file.savedPath, {
+            name: fields.title || fields.name || file.originalName,
+            creatorWallet: fields.creatorWallet || "",
+            role: fields.role || "REEL",
+            copyToStore: false
+          });
 
-        sendJson(res, 200, {
-          ok: true,
-          infoHash: seeded.infoHash,
-          magnetUri: seeded.magnetURI,
-          magnetURI: seeded.magnetURI,
-          name: seeded.name,
-          sizeBytes: seeded.sizeBytes,
-          pieceLength: seeded.torrent?.pieceLength || 16384
-        });
+          sendJson(res, 200, {
+            ok: true,
+            infoHash: seeded.infoHash,
+            magnetUri: seeded.magnetURI,
+            magnetURI: seeded.magnetURI,
+            name: seeded.name,
+            sizeBytes: seeded.sizeBytes,
+            pieceLength: seeded.torrent?.pieceLength || 16384
+          });
+        } catch (seedErr) {
+          if (file.savedPath && fs.existsSync(file.savedPath)) {
+            try {
+              fs.unlinkSync(file.savedPath);
+            } catch {}
+          }
+          throw seedErr;
+        }
         return;
       }
 
@@ -402,6 +597,11 @@ export function startPtqviHttpServer({
         req.method === "POST" &&
         (pathname === "/api/torrents/seed" || pathname === "/api/torrents/start_seed")
       ) {
+        if (!seederEngine) {
+          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
+          return;
+        }
+
         const body = await readJsonBody(req);
         if (!body.filePath) {
           sendJson(res, 400, { ok: false, error: "El campo 'filePath' es obligatorio." });
@@ -431,6 +631,11 @@ export function startPtqviHttpServer({
         req.method === "POST" &&
         (pathname === "/api/torrents/add" || pathname === "/api/torrents/add_magnet_leech")
       ) {
+        if (!seederEngine) {
+          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
+          return;
+        }
+
         const body = await readJsonBody(req);
         const magnet = String(body.magnetURI || body.magnetUri || body.magnet || "").trim();
         if (!magnet) {
@@ -453,37 +658,79 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         7. PAUSAR, REANUDAR O ELIMINAR TORRENT
+         7. PAUSAR, REANUDAR O ELIMINAR TORRENT (Rutas planas + REST)
          ------------------------------------------------------------------ */
-      if (req.method === "POST" && pathname === "/api/torrents/pause_torrent") {
-        const body = await readJsonBody(req);
-        const targetId = body.infoHash || body.magnetURI;
-        const t = targetId ? seederEngine?.client?.get(targetId) : null;
-        if (!t) {
+      if (
+        req.method === "POST" &&
+        (pathname === "/api/torrents/pause" || pathname === "/api/torrents/pause_torrent")
+      ) {
+        if (!seederEngine) {
+          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
+          return;
+        }
+
+        const { torrent } = await resolveTorrentFromRequest(req);
+        if (!torrent) {
           sendJson(res, 404, { ok: false, error: "Torrent no encontrado." });
           return;
         }
-        t.pause();
-        sendJson(res, 200, { ok: true, infoHash: t.infoHash, paused: true });
+
+        torrent.pause();
+        sendJson(res, 200, {
+          ok: true,
+          infoHash: String(torrent.infoHash || "").toLowerCase(),
+          paused: true
+        });
         return;
       }
 
-      if (req.method === "POST" && pathname === "/api/torrents/resume_torrent") {
-        const body = await readJsonBody(req);
-        const targetId = body.infoHash || body.magnetURI;
-        const t = targetId ? seederEngine?.client?.get(targetId) : null;
-        if (!t) {
+      if (
+        req.method === "POST" &&
+        (pathname === "/api/torrents/resume" || pathname === "/api/torrents/resume_torrent")
+      ) {
+        if (!seederEngine) {
+          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
+          return;
+        }
+
+        const { torrent } = await resolveTorrentFromRequest(req);
+        if (!torrent) {
           sendJson(res, 404, { ok: false, error: "Torrent no encontrado." });
           return;
         }
-        t.resume();
-        sendJson(res, 200, { ok: true, infoHash: t.infoHash, paused: false });
+
+        torrent.resume();
+        sendJson(res, 200, {
+          ok: true,
+          infoHash: String(torrent.infoHash || "").toLowerCase(),
+          paused: false
+        });
         return;
       }
 
-      if (req.method === "POST" && pathname === "/api/torrents/remove_torrent") {
-        const body = await readJsonBody(req);
-        const removed = await seederEngine.removeTorrent(body.infoHash || body.magnetURI, {
+      if (
+        (req.method === "POST" &&
+          (pathname === "/api/torrents/remove" || pathname === "/api/torrents/remove_torrent")) ||
+        (req.method === "DELETE" && pathname.startsWith("/api/torrents/"))
+      ) {
+        if (!seederEngine) {
+          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
+          return;
+        }
+
+        const body = req.method === "POST" ? await readJsonBody(req) : {};
+        const pathHash =
+          req.method === "DELETE"
+            ? decodeURIComponent(pathname.slice("/api/torrents/".length))
+            : "";
+        const targetId = body.infoHash || body.magnetURI || pathHash;
+
+        if (!targetId) {
+          sendJson(res, 400, { ok: false, error: "Se requiere 'infoHash' para eliminar la bobina." });
+          return;
+        }
+
+        const removed = await seederEngine.removeTorrent(targetId, {
           deleteFiles: Boolean(body.deleteFiles)
         });
         sendJson(res, 200, { ok: true, removed });
@@ -519,6 +766,10 @@ export function startPtqviHttpServer({
       }
 
       if (req.method === "POST" && pathname === "/api/trust/register") {
+        if (!trustVerifier) {
+          sendJson(res, 503, { ok: false, error: "Verificador PGP no inicializado." });
+          return;
+        }
         const body = await readJsonBody(req);
         const identity = await trustVerifier.registerPublicKey(body.publicKeyArmored, {
           alias: body.alias || "",
@@ -529,6 +780,10 @@ export function startPtqviHttpServer({
       }
 
       if (req.method === "POST" && pathname === "/api/trust/endorse") {
+        if (!trustVerifier) {
+          sendJson(res, 503, { ok: false, error: "Verificador PGP no inicializado." });
+          return;
+        }
         const body = await readJsonBody(req);
         const result = await trustVerifier.submitMingueroEndorsement(body);
         sendJson(res, 200, { ok: true, ...result });
@@ -536,6 +791,10 @@ export function startPtqviHttpServer({
       }
 
       if (req.method === "POST" && pathname === "/api/trust/mita") {
+        if (!trustVerifier) {
+          sendJson(res, 503, { ok: false, error: "Verificador PGP no inicializado." });
+          return;
+        }
         const body = await readJsonBody(req);
         const record = trustVerifier.assignMitaSentence(body.pgpFingerprint, {
           reason: body.reason,
@@ -552,6 +811,9 @@ export function startPtqviHttpServer({
       sendJson(res, 400, { ok: false, error: err.message });
     }
   });
+
+  // Desactivar timeout estricto de petición para subidas multimedia grandes
+  server.requestTimeout = 0;
 
   return new Promise((resolve, reject) => {
     server.once("error", reject);

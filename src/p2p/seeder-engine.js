@@ -5,33 +5,65 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import WebTorrent from "webtorrent";
 import { WIRE_CHUNK_BYTES } from "./wire-handshake.js";
 import { buildNanflixMagnetURI, isStrictNanoAddress } from "../nano/wallet.js";
+import { buildTorrentBufferFromFile } from "./torrent-builder.js";
+import { createSeederRegistry, normalizeInfoHash } from "./seeder-registry.js";
 
 const VALID_MAGNET_BTIH_REGEX = /^magnet:\?.*xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)/i;
-const VALID_INFOHASH_REGEX = /^[a-f0-9]{40}$/i;
-
-function normalizeHash(value) {
-  const clean = String(value || "").trim().toLowerCase();
-  return VALID_INFOHASH_REGEX.test(clean) ? clean : "";
-}
+const VIDEO_EXT_REGEX = /\.(mp4|webm|mkv|m4v|ogg|mov)$/i;
 
 function extractBtihFromMagnet(magnetURI) {
-  const match = String(magnetURI || "").trim().match(VALID_MAGNET_BTIH_REGEX);
+  const match = String(magnetURI || "")
+    .trim()
+    .match(VALID_MAGNET_BTIH_REGEX);
   return match ? match[1].toLowerCase() : "";
+}
+
+function sanitizeFilename(rawName, fallback = "rollo.bin") {
+  const base = path.basename(String(rawName || "").trim());
+  const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : fallback;
+}
+
+function normalizeCreatorWallet(rawWallet) {
+  const clean = String(rawWallet || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^xrb_/, "nano_");
+  if (!clean) return "";
+  if (!isStrictNanoAddress(clean)) {
+    throw new Error(`creatorWallet inválida: ${rawWallet}`);
+  }
+  return clean;
+}
+
+function isSubPath(parentDir, candidatePath) {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  return (
+    resolvedCandidate !== resolvedParent &&
+    resolvedCandidate.startsWith(resolvedParent + path.sep)
+  );
+}
+
+function resolveUniqueTargetPath(targetDir, safeBaseName, sourcePath) {
+  let candidate = path.join(targetDir, safeBaseName);
+  if (!fs.existsSync(candidate) || path.resolve(sourcePath) === candidate) {
+    return candidate;
+  }
+
+  const ext = path.extname(safeBaseName);
+  const stem = path.basename(safeBaseName, ext);
+  const suffix = crypto.randomBytes(2).toString("hex");
+  return path.join(targetDir, `${stem}_${suffix}${ext}`);
 }
 
 /**
  * Crea el motor P2P persistente en disco para el nodo dedicado PTQVI.
- *
- * @param {Object} options
- * @param {string} options.torrentsDir - Ruta absoluta donde se almacenan los archivos sembrados
- * @param {string} options.dataDir - Ruta absoluta para persistir el registro de bobinas
- * @param {Object} options.wireManager - Instancia de createPtqviWireManager()
- * @param {Object} [options.paymentEngine] - Instancia de createPtqviPaymentEngine()
- * @param {Object} [options.config] - Configuración global de config/default.json
  */
 export function createPtqviSeederEngine({
   torrentsDir,
@@ -41,7 +73,8 @@ export function createPtqviSeederEngine({
   config = {}
 } = {}) {
   const events = new EventEmitter();
-  const registryPath = path.resolve(dataDir, "seeding-registry.json");
+  const absTorrentsDir = path.resolve(torrentsDir);
+  const registry = createSeederRegistry(dataDir);
 
   const localTrackerUrl = `ws://127.0.0.1:${config?.network?.trackerWsPort || 8000}`;
   const bootstrapTrackers = Array.isArray(config?.p2p?.bootstrapTrackers)
@@ -55,7 +88,6 @@ export function createPtqviSeederEngine({
   const announceTrackers = Array.from(new Set([localTrackerUrl, ...bootstrapTrackers]));
   const client = new WebTorrent();
 
-  // Mapas de promesas en vuelo para evitar colisiones simultáneas sobre el mismo archivo o BTIH
   const inFlightSeeds = new Map();
   const inFlightMagnets = new Map();
 
@@ -64,43 +96,24 @@ export function createPtqviSeederEngine({
     events.emit("error", err);
   });
 
-  // Registro persistente: Map<infoHash, StoredReelEntry>
-  let persistedReels = {};
+  function findActiveTorrent(infoHashOrMagnet) {
+    const raw = String(infoHashOrMagnet || "").trim();
+    if (!raw || !Array.isArray(client.torrents)) return null;
 
-  function loadRegistry() {
-    try {
-      if (!fs.existsSync(registryPath)) return;
-      const raw = JSON.parse(fs.readFileSync(registryPath, "utf-8").replace(/^\uFEFF/, ""));
-      if (!raw || typeof raw !== "object") return;
+    const targetHash = extractBtihFromMagnet(raw) || normalizeInfoHash(raw);
+    if (!targetHash) return null;
 
-      const sanitized = {};
-      for (const [key, entry] of Object.entries(raw)) {
-        const hash = normalizeHash(entry?.infoHash || key);
-        if (hash && entry && typeof entry === "object") {
-          sanitized[hash] = { ...entry, infoHash: hash };
-        }
-      }
-      persistedReels = sanitized;
-    } catch (err) {
-      console.warn(`[PTQVI SEEDER] Error leyendo registro persistente: ${err.message}`);
-    }
+    return client.torrents.find((t) => normalizeInfoHash(t?.infoHash) === targetHash) || null;
   }
-
-  function saveRegistry() {
-    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
-    fs.writeFileSync(registryPath, JSON.stringify(persistedReels, null, 2), "utf-8");
-  }
-
-  loadRegistry();
 
   /**
    * Vincula extensión BEP-10 (nanflix_xno_wire) y contabilidad de 16 KB a cada peer.
    */
   function attachWireTracking(torrent) {
-    if (!torrent || torrent._ptqviTracked) return;
+    if (!torrent || typeof torrent.on !== "function" || torrent._ptqviTracked) return;
     torrent._ptqviTracked = true;
 
-    const getHash = () => normalizeHash(torrent.infoHash);
+    const getHash = () => normalizeInfoHash(torrent.infoHash);
 
     const bindSingleWire = (wire) => {
       if (!wire || wire._ptqviWireBound) return;
@@ -142,16 +155,27 @@ export function createPtqviSeederEngine({
   }
 
   /**
-   * Siembra un archivo local en disco y genera su enlace magnético NanFlix.
+   * Registra políticas económicas, persiste en seeding-registry.json y vincula BEP-10.
+   */
+  function finalizeAndPersist(torrent, metadata) {
+    attachWireTracking(torrent);
+
+    if (paymentEngine?.setTorrentEconomicPolicy) {
+      paymentEngine.setTorrentEconomicPolicy(metadata.infoHash, {
+        creatorWallet: metadata.creatorWallet,
+        isCommunityFree: !metadata.creatorWallet
+      });
+    }
+
+    return registry.upsert(metadata);
+  }
+
+  /**
+   * Siembra un archivo local en disco generando un .torrent BEP-3 en Buffer.
    */
   function seedLocalFile(
     filePath,
-    {
-      name = "",
-      creatorWallet = "",
-      role = "REEL",
-      copyToStore = true
-    } = {}
+    { name = "", creatorWallet = "", role = "REEL", copyToStore = true } = {}
   ) {
     const rawPath = String(filePath || "").trim();
     if (!rawPath) {
@@ -160,109 +184,139 @@ export function createPtqviSeederEngine({
 
     const resolvedSrc = path.resolve(rawPath);
     if (!fs.existsSync(resolvedSrc) || !fs.statSync(resolvedSrc).isFile()) {
-      return Promise.reject(new Error(`El archivo a sembrar no existe o no es válido: ${resolvedSrc}`));
+      return Promise.reject(
+        new Error(`El archivo a sembrar no existe o no es válido: ${resolvedSrc}`)
+      );
     }
 
-    const baseFilename = path.basename(resolvedSrc);
-    const targetPath = copyToStore ? path.join(path.resolve(torrentsDir), baseFilename) : resolvedSrc;
+    const existingEntry = registry.findByFilePath(resolvedSrc);
+    if (existingEntry) {
+      const activeTorrent = findActiveTorrent(existingEntry.infoHash);
+      if (activeTorrent) {
+        attachWireTracking(activeTorrent);
+        return Promise.resolve({ ...existingEntry, torrent: activeTorrent });
+      }
+    }
 
-    // 1. Reutilizar promesa si este mismo archivo ya está calculando hash en curso
+    const safeBaseName = sanitizeFilename(path.basename(resolvedSrc));
+    const targetPath = copyToStore
+      ? resolveUniqueTargetPath(absTorrentsDir, safeBaseName, resolvedSrc)
+      : resolvedSrc;
+
     if (inFlightSeeds.has(targetPath)) {
       return inFlightSeeds.get(targetPath);
     }
 
-    // 2. Evitar duplicados si el archivo ya está sembrándose en el cliente activo
-    const existingEntry = Object.values(persistedReels).find(
-      (entry) => entry?.filePath && path.resolve(entry.filePath) === targetPath
-    );
-    if (existingEntry) {
-      const activeTorrent = client.get(existingEntry.infoHash);
-      if (activeTorrent) {
-        attachWireTracking(activeTorrent);
-        return Promise.resolve({
-          ...existingEntry,
-          torrent: activeTorrent
-        });
-      }
-    }
-
-    const task = new Promise((resolve, reject) => {
-      const cleanCreator = String(creatorWallet || "")
-        .trim()
-        .toLowerCase()
-        .replace(/^xrb_/, "nano_");
-
-      if (cleanCreator && !isStrictNanoAddress(cleanCreator)) {
-        return reject(new Error(`creatorWallet inválida: ${creatorWallet}`));
-      }
+    const task = (async () => {
+      const cleanCreator = normalizeCreatorWallet(creatorWallet);
+      let copiedFileCreated = false;
 
       if (copyToStore) {
-        fs.mkdirSync(torrentsDir, { recursive: true });
+        await fs.promises.mkdir(absTorrentsDir, { recursive: true });
         if (resolvedSrc !== targetPath) {
-          fs.copyFileSync(resolvedSrc, targetPath);
+          await fs.promises.copyFile(resolvedSrc, targetPath);
+          copiedFileCreated = true;
         }
       }
 
-      const displayName = String(name || baseFilename).trim() || baseFilename;
+      const displayName = String(name || safeBaseName).trim() || safeBaseName;
 
-      const torrent = client.seed(
-        targetPath,
-        {
-          name: displayName,
-          announce: announceTrackers
-        },
-        (readyTorrent) => {
-          const infoHash = normalizeHash(readyTorrent?.infoHash);
-          if (!infoHash) {
-            return reject(new Error("WebTorrent no pudo calcular un infoHash válido al sembrar."));
-          }
+      try {
+        const built = await buildTorrentBufferFromFile(targetPath, announceTrackers);
+        console.log(
+          `[PTQVI SEEDER] Descriptor BEP-3 generado para "${displayName}" (${(built.fileSize / (1024 * 1024)).toFixed(1)} MB)`
+        );
 
-          attachWireTracking(readyTorrent);
-
+        const alreadyActive = findActiveTorrent(built.infoHash);
+        if (alreadyActive) {
           const magnetURI = buildNanflixMagnetURI({
-            infoHash,
+            infoHash: built.infoHash,
             name: displayName,
             creatorWallet: cleanCreator,
             trackers: announceTrackers
           });
-
-          if (paymentEngine?.setTorrentEconomicPolicy) {
-            paymentEngine.setTorrentEconomicPolicy(infoHash, {
-              creatorWallet: cleanCreator,
-              isCommunityFree: !cleanCreator
-            });
-          }
-
-          persistedReels[infoHash] = {
-            infoHash,
+          const saved = finalizeAndPersist(alreadyActive, {
+            infoHash: built.infoHash,
             name: displayName,
             filePath: targetPath,
             magnetURI,
             creatorWallet: cleanCreator,
             role,
-            sizeBytes: readyTorrent.length || 0,
-            addedAt: persistedReels[infoHash]?.addedAt || new Date().toISOString()
-          };
-          saveRegistry();
-
-          console.log(
-            `[PTQVI SEEDER] Sembrando "${displayName}" (${infoHash.slice(0, 12)}...) | Peers: ${readyTorrent.numPeers}`
-          );
-          events.emit("torrent:seeding", persistedReels[infoHash]);
-
-          resolve({
-            ...persistedReels[infoHash],
-            torrent: readyTorrent
+            sizeBytes: built.fileSize
           });
+          return { ...saved, torrent: alreadyActive };
         }
-      );
 
-      if (torrent && typeof torrent.once === "function") {
-        torrent.once("error", (err) => {
-          reject(err instanceof Error ? err : new Error(String(err)));
+        return await new Promise((resolve, reject) => {
+          let settled = false;
+
+          const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err instanceof Error ? err : new Error(String(err)));
+          };
+
+          let torrent;
+          try {
+            torrent = client.add(built.torrentBuffer, {
+              path: path.dirname(targetPath),
+              announce: announceTrackers
+            });
+          } catch (addErr) {
+            return fail(addErr);
+          }
+
+          if (!torrent || typeof torrent.once !== "function") {
+            return fail("WebTorrent no devolvió una instancia válida al añadir el .torrent.");
+          }
+
+          torrent.once("error", fail);
+
+          const onReady = () => {
+            if (settled) return;
+            settled = true;
+
+            const infoHash = normalizeInfoHash(torrent.infoHash) || built.infoHash;
+            const magnetURI = buildNanflixMagnetURI({
+              infoHash,
+              name: displayName,
+              creatorWallet: cleanCreator,
+              trackers: announceTrackers
+            });
+
+            const saved = finalizeAndPersist(torrent, {
+              infoHash,
+              name: displayName,
+              filePath: targetPath,
+              magnetURI,
+              creatorWallet: cleanCreator,
+              role,
+              sizeBytes: torrent.length || built.fileSize
+            });
+
+            console.log(
+              `[PTQVI SEEDER] Sembrando "${displayName}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`
+            );
+            events.emit("torrent:seeding", saved);
+
+            resolve({ ...saved, torrent });
+          };
+
+          if (torrent.ready) {
+            onReady();
+          } else {
+            torrent.once("ready", onReady);
+          }
         });
+      } catch (seedErr) {
+        if (copiedFileCreated && fs.existsSync(targetPath)) {
+          try {
+            await fs.promises.unlink(targetPath);
+          } catch {}
+        }
+        throw seedErr;
       }
-    }).finally(() => {
+    })().finally(() => {
       inFlightSeeds.delete(targetPath);
     });
 
@@ -283,78 +337,94 @@ export function createPtqviSeederEngine({
       );
     }
 
+    let cleanCreator = "";
+    try {
+      cleanCreator = normalizeCreatorWallet(creatorWallet);
+    } catch (walletErr) {
+      return Promise.reject(walletErr);
+    }
+
     if (inFlightMagnets.has(btih)) {
       return inFlightMagnets.get(btih);
     }
 
-    const existing = client.get(btih) || client.get(cleanMagnet);
+    const existing = findActiveTorrent(btih);
     if (existing) {
-      const existingHash = normalizeHash(existing.infoHash) || btih;
+      const existingHash = normalizeInfoHash(existing.infoHash) || btih;
+      const stored = registry.get(existingHash);
       attachWireTracking(existing);
       return Promise.resolve({
         infoHash: existingHash,
-        name: existing.name || persistedReels[existingHash]?.name || "Rollo Activo",
+        name: existing.name || stored?.name || "Rollo Activo",
         magnetURI: existing.magnetURI || cleanMagnet,
         torrent: existing
       });
     }
 
     const task = new Promise((resolve, reject) => {
-      fs.mkdirSync(torrentsDir, { recursive: true });
+      fs.mkdirSync(absTorrentsDir, { recursive: true });
 
       let settled = false;
-      const torrent = client.add(cleanMagnet, {
-        path: torrentsDir,
-        announce: announceTrackers
-      });
-
-      torrent.once("error", (err) => {
+      const fail = (err) => {
         if (settled) return;
         settled = true;
         reject(err instanceof Error ? err : new Error(String(err)));
-      });
+      };
 
-      torrent.once("ready", () => {
+      let torrent;
+      try {
+        torrent = client.add(cleanMagnet, {
+          path: absTorrentsDir,
+          announce: announceTrackers
+        });
+      } catch (addErr) {
+        return fail(addErr);
+      }
+
+      if (!torrent || typeof torrent.once !== "function") {
+        return fail("WebTorrent no pudo inicializar el torrent desde el enlace magnético.");
+      }
+
+      torrent.once("error", fail);
+
+      const onReady = () => {
         if (settled) return;
         settled = true;
 
-        const infoHash = normalizeHash(torrent.infoHash) || btih;
-        attachWireTracking(torrent);
+        const infoHash = normalizeInfoHash(torrent.infoHash) || btih;
+        const safeFileName = sanitizeFilename(torrent.name, `Rollo_${infoHash.slice(0, 8)}`);
+        const files = Array.isArray(torrent.files) ? torrent.files : [];
+        const primaryFile =
+          files.find((f) => VIDEO_EXT_REGEX.test(f.name)) ||
+          (files.length === 1 ? files[0] : null);
 
-        const cleanCreator = String(creatorWallet || "")
-          .trim()
-          .toLowerCase()
-          .replace(/^xrb_/, "nano_");
+        const resolvedFilePath = primaryFile?.path
+          ? path.join(absTorrentsDir, primaryFile.path)
+          : path.join(absTorrentsDir, safeFileName);
 
-        if (paymentEngine?.setTorrentEconomicPolicy) {
-          paymentEngine.setTorrentEconomicPolicy(infoHash, {
-            creatorWallet: cleanCreator,
-            isCommunityFree: !cleanCreator
-          });
-        }
-
-        persistedReels[infoHash] = {
+        const saved = finalizeAndPersist(torrent, {
           infoHash,
-          name: torrent.name || `Rollo_${infoHash.slice(0, 8)}`,
-          filePath: path.join(torrentsDir, torrent.name || ""),
+          name: torrent.name || safeFileName,
+          filePath: resolvedFilePath,
           magnetURI: torrent.magnetURI || cleanMagnet,
           creatorWallet: cleanCreator,
           role,
-          sizeBytes: torrent.length || 0,
-          addedAt: persistedReels[infoHash]?.addedAt || new Date().toISOString()
-        };
-        saveRegistry();
+          sizeBytes: torrent.length || 0
+        });
 
         console.log(
-          `[PTQVI SEEDER] Descargando/Replicando "${torrent.name}" (${infoHash.slice(0, 12)}...)`
+          `[PTQVI SEEDER] Descargando/Replicando "${saved.name}" (${infoHash.slice(0, 12)}...)`
         );
-        events.emit("torrent:added", persistedReels[infoHash]);
+        events.emit("torrent:added", saved);
 
-        resolve({
-          ...persistedReels[infoHash],
-          torrent
-        });
-      });
+        resolve({ ...saved, torrent });
+      };
+
+      if (torrent.ready) {
+        onReady();
+      } else {
+        torrent.once("ready", onReady);
+      }
     }).finally(() => {
       inFlightMagnets.delete(btih);
     });
@@ -369,23 +439,38 @@ export function createPtqviSeederEngine({
   function removeTorrent(infoHashOrMagnet, { deleteFiles = false } = {}) {
     return new Promise((resolve) => {
       const raw = String(infoHashOrMagnet || "").trim();
-      const extracted = extractBtihFromMagnet(raw) || normalizeHash(raw);
-      const target = (extracted && client.get(extracted)) || (raw && client.get(raw)) || null;
-      const normalizedHash = normalizeHash(target?.infoHash) || extracted;
+      const target = findActiveTorrent(raw);
+      const normalizedHash =
+        normalizeInfoHash(target?.infoHash) || extractBtihFromMagnet(raw) || normalizeInfoHash(raw);
 
-      if (normalizedHash && persistedReels[normalizedHash]) {
-        delete persistedReels[normalizedHash];
-        saveRegistry();
+      const storedEntry = normalizedHash ? registry.remove(normalizedHash) : null;
+
+      if (normalizedHash && paymentEngine?.clearTorrentEconomicPolicy) {
+        paymentEngine.clearTorrentEconomicPolicy(normalizedHash);
       }
 
+      const cleanupStoredPath = () => {
+        if (!deleteFiles || !storedEntry?.filePath) return;
+        const absFile = path.resolve(storedEntry.filePath);
+        if (isSubPath(absTorrentsDir, absFile) && fs.existsSync(absFile)) {
+          try {
+            fs.rmSync(absFile, { recursive: true, force: true });
+          } catch (err) {
+            console.warn(`[PTQVI SEEDER] No se pudo borrar archivo residual: ${err.message}`);
+          }
+        }
+      };
+
       if (!target) {
-        return resolve(false);
+        cleanupStoredPath();
+        return resolve(Boolean(storedEntry));
       }
 
       client.remove(target, { destroyStore: deleteFiles }, (err) => {
         if (err) {
           console.warn(`[PTQVI SEEDER] Aviso retirando torrent: ${err.message}`);
         }
+        cleanupStoredPath();
         events.emit("torrent:removed", { infoHash: normalizedHash });
         resolve(true);
       });
@@ -396,12 +481,19 @@ export function createPtqviSeederEngine({
    * Restaura al arrancar todas las bobinas registradas previamente en disco.
    */
   async function restorePersistedTorrents() {
-    const entries = Object.values(persistedReels);
+    const entries = registry.listAll();
     if (entries.length === 0) return 0;
 
     let restored = 0;
     for (const entry of entries) {
       try {
+        const alreadyActive = findActiveTorrent(entry.infoHash);
+        if (alreadyActive) {
+          attachWireTracking(alreadyActive);
+          restored++;
+          continue;
+        }
+
         if (entry.filePath && fs.existsSync(entry.filePath) && fs.statSync(entry.filePath).isFile()) {
           await seedLocalFile(entry.filePath, {
             name: entry.name,
@@ -429,10 +521,10 @@ export function createPtqviSeederEngine({
    */
   function getSwarmTelemetry() {
     const torrents = client.torrents
-      .filter((t) => Boolean(normalizeHash(t?.infoHash)))
+      .filter((t) => Boolean(normalizeInfoHash(t?.infoHash)))
       .map((t) => {
-        const hash = normalizeHash(t.infoHash);
-        const meta = persistedReels[hash] || {};
+        const hash = normalizeInfoHash(t.infoHash);
+        const meta = registry.get(hash) || {};
         const peersSnapshot = wireManager?.getSwarmSnapshot
           ? wireManager.getSwarmSnapshot(hash)
           : [];
@@ -443,7 +535,9 @@ export function createPtqviSeederEngine({
           role: meta.role || "REEL",
           magnetURI: meta.magnetURI || t.magnetURI || "",
           creatorWallet: meta.creatorWallet || "",
+          sizeBytes: t.length || meta.sizeBytes || 0,
           progress: Number(((t.progress || 0) * 100).toFixed(1)),
+          done: Boolean(t.done || t.progress >= 1),
           numPeers: t.numPeers || 0,
           verifiedPeers: peersSnapshot.filter((p) => Boolean(p.wallet || p.pgpFingerprint)).length,
           downloadSpeedKB: Number(((t.downloadSpeed || 0) / 1024).toFixed(1)),
@@ -478,6 +572,7 @@ export function createPtqviSeederEngine({
   return {
     client,
     events,
+    findActiveTorrent,
     seedLocalFile,
     addMagnetToNode,
     removeTorrent,

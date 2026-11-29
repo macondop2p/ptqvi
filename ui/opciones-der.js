@@ -5,6 +5,34 @@
 
 window.selectedInfoHashContext = null;
 let pendingDeleteConfirmHash = null;
+let lastMenuOpenedTimestamp = 0;
+
+/**
+ * Cliente HTTP de respaldo si app.js (ES Module) no expuso window.ptqviApiRequest.
+ */
+async function callPtqviApi(endpoint, options = {}) {
+  if (typeof window.ptqviApiRequest === "function") {
+    return window.ptqviApiRequest(endpoint, options);
+  }
+
+  const token =
+    window.appState?.adminToken || localStorage.getItem("ptqvi_admin_token") || "";
+  const headers = {
+    "Content-Type": "application/json",
+    ...(token ? { "X-PTQVI-Token": token } : {}),
+    ...(options.headers || {})
+  };
+
+  const res = await fetch(`/api${endpoint}`, {
+    ...options,
+    headers
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
 
 /**
  * Busca los datos de la bobina primero en el estado sincronizado del demonio PTQVI
@@ -12,13 +40,22 @@ let pendingDeleteConfirmHash = null;
  */
 function obtenerTorrentContexto(infoHash) {
   if (!infoHash) return null;
-  const normalized = String(infoHash).toLowerCase();
+  const normalized = String(infoHash).trim().toLowerCase();
 
   const daemonList = Array.isArray(window.appState?.torrents) ? window.appState.torrents : [];
-  const fromDaemon = daemonList.find((t) => String(t.infoHash || "").toLowerCase() === normalized);
+  const fromDaemon = daemonList.find(
+    (t) => String(t.infoHash || "").toLowerCase() === normalized
+  );
   if (fromDaemon) return fromDaemon;
 
-  return window.wtClient?.get(normalized) || null;
+  if (window.wtClient && Array.isArray(window.wtClient.torrents)) {
+    return (
+      window.wtClient.torrents.find(
+        (t) => String(t.infoHash || "").toLowerCase() === normalized
+      ) || null
+    );
+  }
+  return null;
 }
 
 /**
@@ -30,8 +67,23 @@ function asegurarElementoContextMenu() {
 
   menu = document.createElement("div");
   menu.id = "torrent-context-menu";
-  menu.role = "menu";
-  menu.className = "fixed hidden z-50 bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl py-1 w-60 text-xs text-slate-200 font-sans";
+  menu.setAttribute("role", "menu");
+  menu.className =
+    "fixed hidden z-50 bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl py-1 w-60 text-xs text-slate-200 font-sans";
+
+  // Estilos base explícitos para garantizar visibilidad incluso sin utilidades Tailwind
+  Object.assign(menu.style, {
+    position: "fixed",
+    zIndex: "9999",
+    display: "none",
+    minWidth: "240px",
+    backgroundColor: "#0f172a",
+    border: "1px solid rgba(51, 65, 85, 0.85)",
+    borderRadius: "8px",
+    boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.6)",
+    padding: "4px 0",
+    color: "#e2e8f0"
+  });
 
   const items = [
     { action: "reproducir", label: "▶️ Proyectar / Reproducir", cls: "text-cyan-400 font-semibold" },
@@ -52,20 +104,36 @@ function asegurarElementoContextMenu() {
     if (item.divider) {
       const hr = document.createElement("div");
       hr.className = "border-t border-slate-800 my-1";
+      hr.style.borderTop = "1px solid #1e293b";
+      hr.style.margin = "4px 0";
       menu.appendChild(hr);
       return;
     }
 
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.role = "menuitem";
+    btn.setAttribute("role", "menuitem");
     btn.setAttribute("data-context-action", item.action);
     btn.className = `w-full text-left px-3 py-1.5 hover:bg-slate-800 transition-colors flex items-center gap-2 ${item.cls}`;
+    Object.assign(btn.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+      width: "100%",
+      textAlign: "left",
+      padding: "6px 12px",
+      background: "transparent",
+      border: "none",
+      color: "inherit",
+      cursor: "pointer",
+      fontSize: "12px"
+    });
     btn.textContent = item.label;
     menu.appendChild(btn);
   });
 
   menu.addEventListener("click", (e) => {
+    e.stopPropagation();
     const btn = e.target.closest("[data-context-action]");
     if (!btn) return;
     const action = btn.getAttribute("data-context-action");
@@ -76,66 +144,124 @@ function asegurarElementoContextMenu() {
   return menu;
 }
 
-function mostrarContextMenu(event, infoHash) {
-  if (event) {
-    event.preventDefault();
-    event.stopPropagation();
+/**
+ * Normaliza parámetros tanto si se invoca como (event, infoHash) como (infoHash, event).
+ */
+function normalizarArgsContexto(arg1, arg2) {
+  let ev = null;
+  let hash = "";
+
+  if (typeof arg1 === "string") {
+    hash = arg1;
+    if (arg2 && typeof arg2 === "object") ev = arg2;
+  } else if (arg1 && typeof arg1 === "object") {
+    ev = arg1;
+    hash = typeof arg2 === "string" ? arg2 : "";
   }
 
-  if (!infoHash) return;
-  window.selectedInfoHashContext = String(infoHash).toLowerCase();
+  return { ev, hash: hash.trim().toLowerCase() };
+}
+
+function mostrarContextMenu(arg1, arg2) {
+  const { ev, hash } = normalizarArgsContexto(arg1, arg2);
+
+  if (ev) {
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+  }
+
+  if (!hash) return;
+
+  window.selectedInfoHashContext = hash;
   pendingDeleteConfirmHash = null;
+  lastMenuOpenedTimestamp = performance.now();
 
   const menu = asegurarElementoContextMenu();
 
-  // Restaurar etiqueta de eliminación por si quedó pendiente de confirmación previa
   const delBtn = menu.querySelector('[data-context-action="eliminar"]');
   if (delBtn) delBtn.textContent = "🗑️ Eliminar del Nodo";
 
   const menuWidth = 244;
   const menuHeight = 330;
-  const clientX = event ? event.clientX : 120;
-  const clientY = event ? event.clientY : 120;
+  let clientX = 140;
+  let clientY = 140;
 
-  const posX = clientX + menuWidth > window.innerWidth ? window.innerWidth - menuWidth - 10 : clientX;
-  const posY = clientY + menuHeight > window.innerHeight ? window.innerHeight - menuHeight - 10 : clientY;
+  if (ev && typeof ev.clientX === "number" && (ev.clientX > 0 || ev.clientY > 0)) {
+    clientX = ev.clientX;
+    clientY = ev.clientY;
+  } else if (ev?.currentTarget?.getBoundingClientRect) {
+    const rect = ev.currentTarget.getBoundingClientRect();
+    clientX = rect.left;
+    clientY = rect.bottom + 4;
+  }
+
+  const posX =
+    clientX + menuWidth > window.innerWidth ? window.innerWidth - menuWidth - 10 : clientX;
+  const posY =
+    clientY + menuHeight > window.innerHeight ? window.innerHeight - menuHeight - 10 : clientY;
 
   menu.style.left = `${Math.max(10, posX)}px`;
   menu.style.top = `${Math.max(10, posY)}px`;
   menu.classList.remove("hidden");
+  menu.style.display = "block";
 }
 
 function ocultarContextMenu() {
   pendingDeleteConfirmHash = null;
   const menu = document.getElementById("torrent-context-menu");
-  if (menu && !menu.classList.contains("hidden")) {
+  if (menu) {
     menu.classList.add("hidden");
+    menu.style.display = "none";
   }
 }
 
-// Delegación global de clic derecho (soporta filas data-infohash y legacy row-*)
-document.addEventListener("contextmenu", (event) => {
-  const path = event.composedPath ? event.composedPath() : [];
-  let row = path.find(
-    (el) =>
-      el?.tagName === "TR" &&
-      (el.hasAttribute("data-infohash") || (el.id && el.id.startsWith("row-")))
-  );
+/**
+ * Extrae el infoHash recorriendo composedPath() (soporta filas <tr>, tarjetas y Shadow DOM).
+ */
+function extraerInfoHashDesdeEvento(event) {
+  const path = typeof event.composedPath === "function" ? event.composedPath() : [event.target];
 
-  if (!row && event.target?.closest) {
-    row = event.target.closest("tr[data-infohash], tr[id^='row-']");
+  for (const el of path) {
+    if (!el || typeof el.getAttribute !== "function") continue;
+    const attrHash = el.getAttribute("data-infohash") || el.dataset?.infohash;
+    if (attrHash) return attrHash;
+
+    if (el.id && el.id.startsWith("row-")) {
+      return el.id.replace("row-", "");
+    }
   }
+  return "";
+}
 
-  if (row) {
-    const infoHash = row.getAttribute("data-infohash") || row.id.replace("row-", "");
+// Delegación global de clic derecho en tabla y Web Components
+document.addEventListener("contextmenu", (event) => {
+  const infoHash = extraerInfoHashDesdeEvento(event);
+  if (infoHash) {
     mostrarContextMenu(event, infoHash);
   }
 });
 
-// Cierre automático al hacer clic fuera o presionar Escape
-document.addEventListener("click", (e) => {
+// Delegación global de botón de opciones (data-context-trigger) dentro o fuera de Shadow DOM
+document.addEventListener("click", (event) => {
+  const path = typeof event.composedPath === "function" ? event.composedPath() : [event.target];
+  const triggerBtn = path.find(
+    (el) => el && typeof el.hasAttribute === "function" && el.hasAttribute("data-context-trigger")
+  );
+
+  if (triggerBtn) {
+    const infoHash =
+      triggerBtn.getAttribute("data-context-trigger") || extraerInfoHashDesdeEvento(event);
+    if (infoHash) {
+      mostrarContextMenu(event, infoHash);
+      return;
+    }
+  }
+
+  // Evitar cierre inmediato si el menú acaba de abrirse en este mismo ciclo de evento
+  if (performance.now() - lastMenuOpenedTimestamp < 60) return;
+
   const menu = document.getElementById("torrent-context-menu");
-  if (menu && !menu.contains(e.target)) {
+  if (menu && menu.style.display !== "none" && !path.includes(menu)) {
     ocultarContextMenu();
   }
 });
@@ -166,6 +292,26 @@ async function copiarTextoPortapapeles(texto, mensajeExito) {
   }
 }
 
+function notificarSeleccionTabla(infoHash, tab = null) {
+  if (window.appState) window.appState.selectedInfoHash = infoHash;
+
+  if (typeof window.seleccionarTorrent === "function") {
+    window.seleccionarTorrent(infoHash);
+  } else if (typeof window.seleccionarTorrentTabla === "function") {
+    window.seleccionarTorrentTabla(infoHash);
+  }
+
+  document.dispatchEvent(
+    new CustomEvent("ptqvi:torrent-selected", {
+      detail: { infoHash, tab }
+    })
+  );
+
+  if (tab && typeof window.cambiarTabDetalle === "function") {
+    window.cambiarTabDetalle(tab);
+  }
+}
+
 async function ejecutarAccionContextMenu(accion) {
   const infoHash = window.selectedInfoHashContext;
 
@@ -188,10 +334,8 @@ async function ejecutarAccionContextMenu(accion) {
 
   switch (accion) {
     case "reproducir":
-      if (window.appState) window.appState.selectedInfoHash = infoHash;
-      if (typeof window.seleccionarTorrent === "function") {
-        window.seleccionarTorrent(infoHash);
-      } else if (typeof window.reproducirTorrent === "function") {
+      notificarSeleccionTabla(infoHash, "reproductor");
+      if (typeof window.reproducirTorrent === "function") {
         window.reproducirTorrent(infoHash);
       }
       break;
@@ -240,13 +384,15 @@ async function ejecutarAccionContextMenu(accion) {
 
     case "pausar":
       try {
-        if (typeof window.ptqviApiRequest === "function") {
-          await window.ptqviApiRequest(`/torrents/${encodeURIComponent(infoHash)}/pause`, { method: "POST" });
-          window.registrarHandshakeLog?.(`⏸️ Bobina pausada en el nodo (${infoHash.slice(0, 12)}...).`, "info");
-          await window.sincronizarConDemonioPtqvi?.();
-        } else if (typeof window.pausarTorrent === "function") {
-          window.pausarTorrent(infoHash);
-        }
+        await callPtqviApi("/torrents/pause", {
+          method: "POST",
+          body: JSON.stringify({ infoHash })
+        });
+        window.registrarHandshakeLog?.(
+          `⏸️ Bobina pausada en el nodo (${infoHash.slice(0, 12)}...).`,
+          "info"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error pausando bobina: ${err.message}`, "error");
       }
@@ -254,22 +400,22 @@ async function ejecutarAccionContextMenu(accion) {
 
     case "reanudar":
       try {
-        if (typeof window.ptqviApiRequest === "function") {
-          await window.ptqviApiRequest(`/torrents/${encodeURIComponent(infoHash)}/resume`, { method: "POST" });
-          window.registrarHandshakeLog?.(`⏯️ Bobina reanudada en el nodo (${infoHash.slice(0, 12)}...).`, "exito");
-          await window.sincronizarConDemonioPtqvi?.();
-        } else if (typeof window.reanudarTorrent === "function") {
-          window.reanudarTorrent(infoHash);
-        }
+        await callPtqviApi("/torrents/resume", {
+          method: "POST",
+          body: JSON.stringify({ infoHash })
+        });
+        window.registrarHandshakeLog?.(
+          `⏯️ Bobina reanudada en el nodo (${infoHash.slice(0, 12)}...).`,
+          "exito"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error reanudando bobina: ${err.message}`, "error");
       }
       break;
 
     case "ver_vale_nano":
-      if (window.appState) window.appState.selectedInfoHash = infoHash;
-      if (typeof window.seleccionarTorrentTabla === "function") window.seleccionarTorrentTabla(infoHash);
-      if (typeof window.cambiarTabDetalle === "function") window.cambiarTabDetalle("liquidaciones");
+      notificarSeleccionTabla(infoHash, "liquidaciones");
       break;
 
     case "ver_creador": {
@@ -295,13 +441,15 @@ async function ejecutarAccionContextMenu(accion) {
 
     case "eliminar":
       try {
-        if (typeof window.ptqviApiRequest === "function") {
-          await window.ptqviApiRequest(`/torrents/${encodeURIComponent(infoHash)}`, { method: "DELETE" });
-          window.registrarHandshakeLog?.(`🗑️ Bobina eliminada del nodo PTQVI (${infoHash.slice(0, 12)}...).`, "info");
-          await window.sincronizarConDemonioPtqvi?.();
-        } else if (typeof window.eliminarTorrent === "function") {
-          window.eliminarTorrent(infoHash);
-        }
+        await callPtqviApi("/torrents/remove_torrent", {
+          method: "POST",
+          body: JSON.stringify({ infoHash, deleteFiles: false })
+        });
+        window.registrarHandshakeLog?.(
+          `🗑️ Bobina eliminada del nodo PTQVI (${infoHash.slice(0, 12)}...).`,
+          "info"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error eliminando bobina: ${err.message}`, "error");
       }

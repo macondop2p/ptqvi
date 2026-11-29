@@ -3,6 +3,8 @@
    ubicacion: C:\xampp\htdocs\ptqvi\ui\components\modals-container.js
    ======================================================================== */
 
+const NANO_ADDRESS_REGEX = /^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/i;
+
 class NanflixModals extends HTMLElement {
   constructor() {
     super();
@@ -21,42 +23,47 @@ class NanflixModals extends HTMLElement {
         aria-modal="true"
         aria-labelledby="modal-wallet-title"
         aria-hidden="true"
-        class="fixed inset-0 bg-slate-950 hidden items-center justify-center p-4 z-50">
+        class="fixed inset-0 bg-slate-950/90 hidden items-center justify-center p-4 z-50">
         <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl">
           <h2 id="modal-wallet-title" class="text-sm font-bold text-cyan-400 border-b border-slate-800 pb-2 mb-3 flex items-center justify-between">
             <span>🔑 Billetera y Nodo Nano (XNO)</span>
-            <span class="text-slate-400 font-normal">Keystore Nodo PTQVI</span>
+            <span id="wallet-rpc-badge" class="text-slate-400 font-normal">RPC: verificando...</span>
           </h2>
 
           <div class="mb-3">
             <label for="custody-address" class="block text-slate-400 mb-1">Dirección Pública Activa del Nodo (nano_...):</label>
-            <input
-              type="text"
-              id="custody-address"
-              readonly
-              placeholder="nano_sin_configurar"
-              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-emerald-400 font-mono"
-            />
+            <div class="flex gap-2">
+              <input
+                type="text"
+                id="custody-address"
+                readonly
+                placeholder="nano_sin_configurar"
+                class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-emerald-400 font-mono"
+              />
+              <button
+                type="button"
+                id="btn-copiar-wallet"
+                class="bg-slate-800 hover:bg-cyan-950/80 text-cyan-400 border border-slate-700/80 px-3 py-1 rounded shrink-0">
+                📋 Copiar
+              </button>
+            </div>
           </div>
 
-          <div class="mb-3">
-            <label for="custody-seed" class="block text-slate-400 mb-1">Seed Privada (64 hex — opcional si ya está en disco):</label>
-            <input
-              type="password"
-              id="custody-seed"
-              autocomplete="off"
-              placeholder="••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••"
-              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-cyan-400 font-mono"
-            />
+          <div class="mb-3 bg-slate-950 border border-slate-800 rounded p-2.5 flex items-center justify-between">
+            <div>
+              <span class="block text-slate-400">Saldo Confirmado en Nodo:</span>
+              <span id="wallet-modal-balance" class="text-sm font-bold text-emerald-400 font-mono">0.000000 XNO</span>
+            </div>
+            <span class="text-[11px] text-slate-500 font-mono">Custodia AES-256-GCM en disco</span>
           </div>
 
           <div class="border-t border-slate-800 pt-2 mb-3">
-            <label for="nano-api-key" class="block text-slate-400 mb-1">Token de Administración PTQVI / API Key RPC:</label>
+            <label for="nano-api-key" class="block text-slate-400 mb-1">Token de Administración PTQVI (X-PTQVI-Token):</label>
             <input
               type="password"
               id="nano-api-key"
               autocomplete="off"
-              placeholder="Token X-PTQVI-Token o API Key RPC..."
+              placeholder="Token requerido para operaciones de escritura..."
               class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-amber-300 font-mono"
             />
           </div>
@@ -64,24 +71,32 @@ class NanflixModals extends HTMLElement {
           <div class="flex gap-2 mb-2">
             <button
               type="button"
-              id="btn-generar-seed"
+              id="btn-pocket-nano"
               class="bg-slate-800 hover:bg-emerald-950/80 hover:text-emerald-400 border border-slate-700/80 text-slate-200 px-3 py-2 rounded w-full transition-colors">
-              💰 Embolsar Pendientes (Pocket)
+              💰 Embolsar (Pocket)
             </button>
+            <button
+              type="button"
+              id="btn-settle-nano"
+              class="bg-slate-800 hover:bg-amber-950/80 hover:text-amber-300 border border-slate-700/80 text-slate-200 px-3 py-2 rounded w-full transition-colors">
+              ⚡ Liquidar Lote XNO
+            </button>
+          </div>
+
+          <div class="flex gap-2">
             <button
               type="button"
               id="btn-guardar-wallet"
               class="bg-cyan-950/80 hover:bg-slate-800 border border-slate-700/80 text-cyan-400 font-bold px-3 py-2 rounded w-full transition-colors">
-              💾 Guardar Token / Wallet
+              💾 Guardar Token Admin
+            </button>
+            <button
+              type="button"
+              id="btn-cerrar-wallet"
+              class="bg-slate-800 hover:bg-slate-700 text-slate-400 px-3 py-2 rounded w-full transition-colors">
+              Cerrar
             </button>
           </div>
-
-          <button
-            type="button"
-            id="btn-cerrar-wallet"
-            class="w-full bg-slate-800 hover:bg-slate-700 text-slate-400 py-1.5 rounded transition-colors">
-            Cerrar
-          </button>
         </div>
       </div>
 
@@ -92,7 +107,7 @@ class NanflixModals extends HTMLElement {
         aria-modal="true"
         aria-labelledby="modal-magnet-title"
         aria-hidden="true"
-        class="fixed inset-0 bg-slate-950 hidden items-center justify-center p-4 z-50">
+        class="fixed inset-0 bg-slate-950/90 hidden items-center justify-center p-4 z-50">
         <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl">
           <h2 id="modal-magnet-title" class="text-sm font-bold text-cyan-400 border-b border-slate-800 pb-2 mb-3">
             🧲 Añadir Magnet Link al Nodo Persistente
@@ -142,7 +157,7 @@ class NanflixModals extends HTMLElement {
         aria-modal="true"
         aria-labelledby="modal-crear-title"
         aria-hidden="true"
-        class="fixed inset-0 bg-slate-950 hidden items-center justify-center p-4 z-50">
+        class="fixed inset-0 bg-slate-950/90 hidden items-center justify-center p-4 z-50">
         <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl">
           <h2 id="modal-crear-title" class="text-sm font-bold text-amber-400 border-b border-slate-800 pb-2 mb-3">
             🚀 Sembrar Archivo en Almacenamiento PTQVI
@@ -222,7 +237,7 @@ class NanflixModals extends HTMLElement {
         aria-modal="true"
         aria-labelledby="modal-pgp-title"
         aria-hidden="true"
-        class="fixed inset-0 bg-slate-950 hidden items-center justify-center p-4 z-50">
+        class="fixed inset-0 bg-slate-950/90 hidden items-center justify-center p-4 z-50">
         <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl">
           <h2 id="modal-pgp-title" class="text-sm font-bold text-purple-300 border-b border-slate-800 pb-2 mb-3">
             🛡️ Gobernanza PGP // Mingueros &amp; La Mita
@@ -272,6 +287,32 @@ class NanflixModals extends HTMLElement {
     this._initialized = true;
   }
 
+  _syncWalletModalFields() {
+    const addrInput = this.querySelector("#custody-address");
+    const tokenInput = this.querySelector("#nano-api-key");
+    const balanceEl = this.querySelector("#wallet-modal-balance");
+    const rpcBadge = this.querySelector("#wallet-rpc-badge");
+
+    if (addrInput) {
+      addrInput.value = window.appState?.myWallet || "nano_sin_configurar";
+    }
+    if (tokenInput) {
+      tokenInput.value =
+        window.appState?.adminToken || localStorage.getItem("ptqvi_admin_token") || "";
+    }
+    if (balanceEl) {
+      const bal = Number(window.appState?.saldoWallet || 0);
+      balanceEl.textContent = `${bal.toFixed(6)} XNO`;
+    }
+    if (rpcBadge) {
+      const rpcOk = Boolean(window.appState?.tulpa?.stoneNanoRpc);
+      rpcBadge.textContent = rpcOk ? "● RPC Nano Conectado" : "○ RPC Nano Offline";
+      rpcBadge.className = rpcOk
+        ? "text-emerald-400 font-normal"
+        : "text-amber-400 font-normal";
+    }
+  }
+
   _bindModalHelpers() {
     window.abrirModal = (modalId) => {
       const el = document.getElementById(modalId);
@@ -281,10 +322,7 @@ class NanflixModals extends HTMLElement {
       el.setAttribute("aria-hidden", "false");
 
       if (modalId === "modal-wallet") {
-        const addrInput = document.getElementById("custody-address");
-        const tokenInput = document.getElementById("nano-api-key");
-        if (addrInput) addrInput.value = window.appState?.myWallet || "nano_sin_configurar";
-        if (tokenInput) tokenInput.value = localStorage.getItem("ptqvi_admin_token") || "";
+        this._syncWalletModalFields();
       }
     };
 
@@ -296,7 +334,6 @@ class NanflixModals extends HTMLElement {
       el.setAttribute("aria-hidden", "true");
     };
 
-    // Cerrar al hacer clic en el fondo oscuro del modal
     this.querySelectorAll('[role="dialog"]').forEach((backdrop) => {
       backdrop.addEventListener("click", (e) => {
         if (e.target === backdrop) {
@@ -305,7 +342,6 @@ class NanflixModals extends HTMLElement {
       });
     });
 
-    // Cerrar con tecla Escape
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       this.querySelectorAll('[role="dialog"]:not(.hidden)').forEach((openModal) => {
@@ -315,12 +351,69 @@ class NanflixModals extends HTMLElement {
   }
 
   _bindEvents() {
-    // 1. Wallet & Pocket
-    this.querySelector("#btn-generar-seed")?.addEventListener("click", async () => {
-      if (typeof window.iniciarServiciosNanoWallet === "function") {
-        await window.iniciarServiciosNanoWallet();
-      } else if (typeof window.generarNuevaSeed === "function") {
-        window.generarNuevaSeed();
+    // 1. Wallet Nano: Copiar dirección, Pocket, Settle y Token Admin
+    this.querySelector("#btn-copiar-wallet")?.addEventListener("click", async () => {
+      const addr = this.querySelector("#custody-address")?.value.trim() || "";
+      if (!addr || !NANO_ADDRESS_REGEX.test(addr)) return;
+      try {
+        await navigator.clipboard.writeText(addr);
+        window.registrarHandshakeLog?.("📋 Dirección Nano del nodo copiada.", "exito");
+      } catch {
+        // Fallback silencioso
+      }
+    });
+
+    this.querySelector("#btn-pocket-nano")?.addEventListener("click", async (e) => {
+      if (this._submitting) return;
+      const btn = e.currentTarget;
+      this._submitting = true;
+      btn.disabled = true;
+      btn.textContent = "⏳ Embolsando...";
+
+      try {
+        const res = await window.ptqviApiRequest("/nano/pocket", { method: "POST" });
+        const count = Number(res.pocketedCount) || 0;
+        window.registrarHandshakeLog?.(
+          count > 0
+            ? `💰 Nodo PTQVI embolsó ${count} bloque(s) XNO pendientes.`
+            : "ℹ️ No hay bloques Nano pendientes por embolsar.",
+          count > 0 ? "exito" : "info"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
+        this._syncWalletModalFields();
+      } catch (err) {
+        window.registrarHandshakeLog?.(`❌ Error en pocket Nano: ${err.message}`, "error");
+      } finally {
+        this._submitting = false;
+        btn.disabled = false;
+        btn.textContent = "💰 Embolsar (Pocket)";
+      }
+    });
+
+    this.querySelector("#btn-settle-nano")?.addEventListener("click", async (e) => {
+      if (this._submitting) return;
+      const btn = e.currentTarget;
+      this._submitting = true;
+      btn.disabled = true;
+      btn.textContent = "⏳ Liquidando...";
+
+      try {
+        const res = await window.ptqviApiRequest("/nano/settle", { method: "POST" });
+        const count = Number(res.settledCount) || 0;
+        window.registrarHandshakeLog?.(
+          count > 0
+            ? `⚡ Liquidación on-chain completada: ${count} transacción(es) XNO emitidas.`
+            : "ℹ️ Sin bloques de 16 KB pendientes por liquidar.",
+          count > 0 ? "exito" : "info"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
+        this._syncWalletModalFields();
+      } catch (err) {
+        window.registrarHandshakeLog?.(`❌ Error liquidando XNO: ${err.message}`, "error");
+      } finally {
+        this._submitting = false;
+        btn.disabled = false;
+        btn.textContent = "⚡ Liquidar Lote XNO";
       }
     });
 
@@ -331,14 +424,13 @@ class NanflixModals extends HTMLElement {
       } else {
         localStorage.removeItem("ptqvi_admin_token");
       }
-
-      if (typeof window.guardarConfiguracionWallet === "function") {
-        window.guardarConfiguracionWallet();
-      } else {
-        window.registrarHandshakeLog?.("✅ Token de administración PTQVI actualizado.", "exito");
-        window.cerrarModal("modal-wallet");
-        await window.sincronizarConDemonioPtqvi?.();
+      if (window.appState) {
+        window.appState.adminToken = tokenVal;
       }
+
+      window.registrarHandshakeLog?.("✅ Token de administración PTQVI actualizado.", "exito");
+      window.cerrarModal("modal-wallet");
+      await window.sincronizarConDemonioPtqvi?.();
     });
 
     this.querySelector("#btn-cerrar-wallet")?.addEventListener("click", () => {
@@ -362,18 +454,17 @@ class NanflixModals extends HTMLElement {
       btn.textContent = "⏳ Conectando al enjambre...";
 
       try {
-        if (typeof window.ptqviApiRequest === "function") {
-          const res = await window.ptqviApiRequest("/torrents/add", {
-            method: "POST",
-            body: { magnetURI, role }
-          });
-          window.registrarHandshakeLog?.(`🧲 Bobina añadida al nodo: ${res.name} (${res.infoHash.slice(0, 12)}...)`, "exito");
-          this.querySelector("#input-magnet-link").value = "";
-          window.cerrarModal("modal-magnet");
-          await window.sincronizarConDemonioPtqvi?.();
-        } else if (typeof window.procesarMagnetInput === "function") {
-          window.procesarMagnetInput();
-        }
+        const res = await window.ptqviApiRequest("/torrents/add", {
+          method: "POST",
+          body: { magnetURI, role }
+        });
+        window.registrarHandshakeLog?.(
+          `🧲 Bobina añadida al nodo: ${res.name} (${res.infoHash.slice(0, 12)}...)`,
+          "exito"
+        );
+        this.querySelector("#input-magnet-link").value = "";
+        window.cerrarModal("modal-magnet");
+        await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error añadiendo magnet: ${err.message}`, "error");
       } finally {
@@ -400,6 +491,15 @@ class NanflixModals extends HTMLElement {
 
       const title = this.querySelector("#input-seed-title")?.value.trim() || file.name;
       const creatorWallet = this.querySelector("#input-seed-creator-wallet")?.value.trim() || "";
+
+      if (creatorWallet && !NANO_ADDRESS_REGEX.test(creatorWallet)) {
+        window.registrarHandshakeLog?.(
+          "⚠️ Dirección Nano del creador inválida (debe iniciar con nano_1 o nano_3 y tener 65 caracteres).",
+          "error"
+        );
+        return;
+      }
+
       const role = file.name.endsWith(".pgp") || file.name.endsWith(".json") ? "CATALOG_MANIFEST" : "REEL";
 
       const btn = e.currentTarget;
@@ -408,42 +508,29 @@ class NanflixModals extends HTMLElement {
       btn.textContent = "⏳ Subiendo y calculando piezas...";
 
       try {
-        if (typeof window.ptqviApiRequest === "function") {
-          const formData = new FormData();
-          formData.append("file", file);
-          formData.append("title", title);
-          formData.append("creatorWallet", creatorWallet);
-          formData.append("role", role);
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("title", title);
+        formData.append("creatorWallet", creatorWallet.toLowerCase().replace(/^xrb_/, "nano_"));
+        formData.append("role", role);
 
-          const headers = {};
-          const adminToken = localStorage.getItem("ptqvi_admin_token") || "";
-          if (adminToken) headers["X-PTQVI-Token"] = adminToken;
+        const data = await window.ptqviApiRequest("/upload-seed", {
+          method: "POST",
+          body: formData
+        });
 
-          const response = await fetch("/api/upload-seed", {
-            method: "POST",
-            headers,
-            body: formData
-          });
-          const data = await response.json();
-          if (!response.ok || data.ok === false) {
-            throw new Error(data.error || `HTTP ${response.status}`);
-          }
+        const magnetOut = this.querySelector("#generated-magnet");
+        if (magnetOut) magnetOut.value = data.magnetURI;
 
-          const magnetOut = this.querySelector("#generated-magnet");
-          if (magnetOut) magnetOut.value = data.magnetURI;
-
-          if (navigator.clipboard?.writeText && data.magnetURI) {
-            navigator.clipboard.writeText(data.magnetURI).catch(() => {});
-          }
-
-          window.registrarHandshakeLog?.(
-            `🚀 Sembrando "${data.name}" (${data.infoHash.slice(0, 12)}...) en disco PTQVI.`,
-            "exito"
-          );
-          await window.sincronizarConDemonioPtqvi?.();
-        } else if (typeof window.crearYSembrarTorrent === "function") {
-          window.crearYSembrarTorrent();
+        if (navigator.clipboard?.writeText && data.magnetURI) {
+          navigator.clipboard.writeText(data.magnetURI).catch(() => {});
         }
+
+        window.registrarHandshakeLog?.(
+          `🚀 Sembrando "${data.name}" (${data.infoHash.slice(0, 12)}...) en disco PTQVI.`,
+          "exito"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error sembrando archivo: ${err.message}`, "error");
       } finally {
@@ -479,7 +566,7 @@ class NanflixModals extends HTMLElement {
       }
 
       try {
-        await window.ptqviApiRequest?.("/trust/mita", {
+        await window.ptqviApiRequest("/trust/mita", {
           method: "POST",
           body: { pgpFingerprint, requiredChunks16KB, reason: "LA_TULPA_GOVERNANCE" }
         });

@@ -11,6 +11,18 @@ import {
 
 const STRICT_NANO_REGEX = /^nano_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/;
 const HEX_64_REGEX = /^[0-9A-F]{64}$/;
+const INFOHASH_40_REGEX = /^[0-9a-f]{40}$/;
+const MAX_ACCOUNT_INDEX = 0xffffffff;
+
+/**
+ * Normaliza prefijo antiguo xrb_ a nano_ en minúsculas sin espacios.
+ */
+export function normalizeNanoAddress(address) {
+  return String(address || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^xrb_/, "nano_");
+}
 
 /**
  * Validación estricta de dirección Nano:
@@ -34,11 +46,16 @@ export function deriveNanoAccount(seedHex, index = 0) {
     throw new Error("La semilla Nano debe tener exactamente 64 caracteres hexadecimales.");
   }
 
+  if (!Number.isInteger(index) || index < 0 || index > MAX_ACCOUNT_INDEX) {
+    throw new Error(`Índice de derivación Nano inválido: ${index} (debe ser entero entre 0 y ${MAX_ACCOUNT_INDEX}).`);
+  }
+
   const secretKey = nanocurrency.deriveSecretKey(cleanSeed, index);
   const publicKey = nanocurrency.derivePublicKey(secretKey);
   const address = nanocurrency.deriveAddress(publicKey, { useNanoPrefix: true });
 
   return {
+    index,
     seed: cleanSeed,
     secretKey,
     publicKey,
@@ -47,17 +64,25 @@ export function deriveNanoAccount(seedHex, index = 0) {
 }
 
 /**
- * Genera una nueva billetera Nano y la guarda cifrada en el keystore del nodo PTQVI.
+ * Genera o importa una billetera Nano y la guarda cifrada (AES-256-GCM) en el keystore del nodo.
  */
-export async function initNodeWallet({ keystorePath, passphrase, existingSeedHex = null } = {}) {
+export async function initNodeWallet({
+  keystorePath,
+  passphrase,
+  existingSeedHex = null,
+  accountIndex = 0
+} = {}) {
   const seed = existingSeedHex
     ? String(existingSeedHex).trim().toUpperCase()
     : (await nanocurrency.generateSeed()).toUpperCase();
 
-  const account = deriveNanoAccount(seed, 0);
+  const account = deriveNanoAccount(seed, accountIndex);
 
-  if (keystorePath && passphrase) {
-    saveEncryptedKeystore(keystorePath, account.seed, passphrase);
+  if (keystorePath) {
+    if (!passphrase || String(passphrase).length < 8) {
+      throw new Error("Se requiere una passphrase de al menos 8 caracteres para cifrar el keystore Nano.");
+    }
+    await saveEncryptedKeystore(keystorePath, account.seed, passphrase);
   }
 
   return {
@@ -68,25 +93,41 @@ export async function initNodeWallet({ keystorePath, passphrase, existingSeedHex
 }
 
 /**
- * Obtiene la dirección Nano activa del nodo desde config, entorno o keystore cifrado.
+ * Obtiene la dirección Nano activa del nodo desde keystore cifrado o configuración,
+ * alertando si existe discrepancia entre ambos.
  */
-export function resolveNodeWalletAddress({ configWallet = "", keystorePath = "", passphrase = "" } = {}) {
-  const candidate = String(configWallet || "").trim().toLowerCase().replace(/^xrb_/, "nano_");
-  if (isStrictNanoAddress(candidate)) {
-    return candidate;
+export function resolveNodeWalletAddress({
+  configWallet = "",
+  keystorePath = "",
+  passphrase = "",
+  accountIndex = 0
+} = {}) {
+  const configured = normalizeNanoAddress(configWallet);
+  const hasValidConfig = isStrictNanoAddress(configured);
+
+  let derivedFromKeystore = "";
+  if (keystorePath && passphrase) {
+    try {
+      const seed = loadNodeSeed({ keystorePath, passphrase });
+      derivedFromKeystore = deriveNanoAccount(seed, accountIndex).address;
+    } catch {
+      // Keystore aún no inicializado o passphrase pendiente
+    }
   }
 
-  try {
-    const seed = loadNodeSeed({ keystorePath, passphrase });
-    return deriveNanoAccount(seed, 0).address;
-  } catch {
-    return "";
+  if (hasValidConfig && derivedFromKeystore && configured !== derivedFromKeystore) {
+    console.warn(
+      `[PTQVI WALLET] Discrepancia detectada: configWallet (${configured}) difiere del keystore (${derivedFromKeystore}). Se prioriza el keystore activo.`
+    );
+    return derivedFromKeystore;
   }
+
+  return derivedFromKeystore || (hasValidConfig ? configured : "");
 }
 
 /**
  * Construye un enlace Magnet compatible con NanFlix y PTQVI anexando creator_wallet
- * y los trackers WebSocket del nodo dedicado.
+ * y los trackers WebSocket deduplicados del nodo dedicado.
  */
 export function buildNanflixMagnetURI({
   infoHash,
@@ -95,14 +136,15 @@ export function buildNanflixMagnetURI({
   trackers = []
 } = {}) {
   const cleanHash = String(infoHash || "").trim().toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(cleanHash)) {
+  if (!INFOHASH_40_REGEX.test(cleanHash)) {
     throw new Error("InfoHash inválido: debe tener 40 caracteres hexadecimales.");
   }
 
+  const cleanName = String(name || "Rollo_PTQVI").trim() || "Rollo_PTQVI";
   const params = new URLSearchParams();
-  params.set("dn", name);
+  params.set("dn", cleanName);
 
-  const normalizedWallet = String(creatorWallet || "").trim().toLowerCase().replace(/^xrb_/, "nano_");
+  const normalizedWallet = normalizeNanoAddress(creatorWallet);
   if (normalizedWallet) {
     if (!isStrictNanoAddress(normalizedWallet)) {
       throw new Error(`La wallet del creador no es una dirección Nano válida: ${creatorWallet}`);
@@ -111,10 +153,16 @@ export function buildNanflixMagnetURI({
   }
 
   let uri = `magnet:?xt=urn:btih:${cleanHash}&${params.toString()}`;
-  for (const tr of trackers) {
-    if (tr) {
-      uri += `&tr=${encodeURIComponent(tr)}`;
-    }
+  const uniqueTrackers = Array.from(
+    new Set(
+      (Array.isArray(trackers) ? trackers : [])
+        .map((tr) => String(tr || "").trim())
+        .filter(Boolean)
+    )
+  );
+
+  for (const tr of uniqueTrackers) {
+    uri += `&tr=${encodeURIComponent(tr)}`;
   }
 
   return uri;

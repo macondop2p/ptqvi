@@ -9,8 +9,10 @@ import {
   TRUST_STATES,
   normalizeNanoAddress
 } from "./wire-handshake.js";
+import { isStrictNanoAddress } from "../nano/wallet.js";
 
 const MIN_CHAIN_UNIT_XNO = 0.000001; // 1 microXNO mínimo operable on-chain
+const MAX_SEEN_RECEIPTS = 5000;
 
 function roundExactXno(val, decimals = 10) {
   const num = Number(val);
@@ -21,13 +23,18 @@ function roundChainXno(val) {
   return roundExactXno(val, 6);
 }
 
+function sanitizeStrictWallet(rawWallet) {
+  const normalized = normalizeNanoAddress(rawWallet || "");
+  return isStrictNanoAddress(normalized) ? normalized : "";
+}
+
 /**
  * Crea el gestor de liquidaciones P2P y verificación de recibos Wire para PTQVI.
  *
  * @param {Object} options
  * @param {Object} options.wireManager - Instancia devuelta por createPtqviWireManager()
  * @param {Object} [options.config] - Configuración p2p/nano de config/default.json
- * @param {(recipients: Array<{ role: string, address: string, amountXno: number, peerId?: string }>) => Promise<Array<{ address: string, txHash: string, amountXno: number }>>} [options.executeOnChainBatch]
+ * @param {(recipients: Array<{ role: string, address: string, amountXno: number, peerId?: string }>) => Promise<Array<{ role?: string, address: string, txHash: string, amountXno: number, peerId?: string }>>} [options.executeOnChainBatch]
  * @param {(txHash: string, expectedRecipient: string) => Promise<{ verified: boolean, amountXno: number }>} [options.verifyOnChainReceipt]
  */
 export function createPtqviPaymentEngine({
@@ -43,10 +50,18 @@ export function createPtqviPaymentEngine({
   const torrentPolicies = new Map();
 
   const defaultRatePerChunk = Number(config?.p2p?.pricePerPieceXno) || 0.0000000001;
-  const theaterWallet = normalizeNanoAddress(config?.nano?.theaterWallet || "");
+  const theaterWallet = sanitizeStrictWallet(config?.nano?.theaterWallet || "");
 
   let settlementTimer = null;
   let settlementInFlight = false;
+
+  function rememberReceiptHash(hash) {
+    if (seenReceiptHashes.size >= MAX_SEEN_RECEIPTS) {
+      const oldest = seenReceiptHashes.values().next().value;
+      if (oldest) seenReceiptHashes.delete(oldest);
+    }
+    seenReceiptHashes.add(hash);
+  }
 
   /**
    * Registra la política económica firmada de un torrent (creador, tarifa por 16 KB, licencia libre).
@@ -55,16 +70,26 @@ export function createPtqviPaymentEngine({
     const hash = String(infoHash || "").trim().toLowerCase();
     if (!hash) return;
 
-    const creatorWallet = normalizeNanoAddress(policy.creatorWallet || "");
-    const pricePerChunkXno = Number(policy.pricePerChunkXno) > 0
-      ? Number(policy.pricePerChunkXno)
-      : defaultRatePerChunk;
+    const creatorWallet = sanitizeStrictWallet(policy.creatorWallet || "");
+    const pricePerChunkXno =
+      Number(policy.pricePerChunkXno) > 0
+        ? Number(policy.pricePerChunkXno)
+        : defaultRatePerChunk;
 
     torrentPolicies.set(hash, {
       creatorWallet,
       pricePerChunkXno,
       isCommunityFree: Boolean(policy.isCommunityFree || !creatorWallet)
     });
+  }
+
+  /**
+   * Elimina la política económica cuando una bobina es retirada del nodo.
+   */
+  function clearTorrentEconomicPolicy(infoHash) {
+    const hash = String(infoHash || "").trim().toLowerCase();
+    if (!hash) return false;
+    return torrentPolicies.delete(hash);
   }
 
   /**
@@ -80,7 +105,7 @@ export function createPtqviPaymentEngine({
   }) {
     const cleanHash = String(txHash || "").trim().toUpperCase();
     const claimedAmount = roundChainXno(amountXno);
-    const targetWallet = normalizeNanoAddress(recipientWallet);
+    const targetWallet = sanitizeStrictWallet(recipientWallet);
 
     if (!cleanHash || claimedAmount < MIN_CHAIN_UNIT_XNO) return null;
     if (seenReceiptHashes.has(cleanHash)) return null;
@@ -107,7 +132,7 @@ export function createPtqviPaymentEngine({
         return null;
       }
 
-      seenReceiptHashes.add(cleanHash);
+      rememberReceiptHash(cleanHash);
       const verifiedAmount = roundChainXno(check.amountXno);
       const receiptEvent = {
         infoHash: String(infoHash || "").toLowerCase(),
@@ -169,18 +194,22 @@ export function createPtqviPaymentEngine({
           isCommunityFree: true
         };
 
-        // Filtrar peers elegibles: con wallet válida, bloques sin liquidar y NO en Mita
-        const eligiblePeers = [];
+        // Instantánea de peers elegibles: wallet válida, bloques > 0 y NO en Mita
+        const eligibleSnapshots = [];
         let totalUnsettledChunks = 0;
 
         for (const peer of peersMap.values()) {
-          if (
-            peer.trustState !== TRUST_STATES.MITA &&
-            peer.wallet &&
-            peer.unsettledChunks16KB > 0
-          ) {
-            eligiblePeers.push(peer);
-            totalUnsettledChunks += peer.unsettledChunks16KB;
+          const validWallet = sanitizeStrictWallet(peer.wallet);
+          const chunks = Math.floor(Number(peer.unsettledChunks16KB) || 0);
+          if (peer.trustState !== TRUST_STATES.MITA && validWallet && chunks > 0) {
+            eligibleSnapshots.push({
+              peer,
+              peerId: peer.peerId,
+              wallet: validWallet,
+              trustState: peer.trustState,
+              chunksSnapshot: chunks
+            });
+            totalUnsettledChunks += chunks;
           }
         }
 
@@ -199,27 +228,31 @@ export function createPtqviPaymentEngine({
         const recipients = [];
         let creatorShare = roundChainXno(amountToSettle * split.creator);
         const seedersPool = roundChainXno(amountToSettle * split.seeders);
-        const theaterShare = roundChainXno(amountToSettle * split.theater);
+        let theaterShare = roundChainXno(amountToSettle * split.theater);
 
         // Reparto proporcional a los bloques de 16 KB servidos por cada seeder (Mingueros/Aliados)
-        if (seedersPool >= MIN_CHAIN_UNIT_XNO && eligiblePeers.length > 0) {
+        if (seedersPool >= MIN_CHAIN_UNIT_XNO && eligibleSnapshots.length > 0) {
           let distributedSeeders = 0;
-          for (const peer of eligiblePeers) {
-            const weight = peer.unsettledChunks16KB / totalUnsettledChunks;
+          for (const item of eligibleSnapshots) {
+            const weight = item.chunksSnapshot / totalUnsettledChunks;
             const peerShare = roundChainXno(seedersPool * weight);
             if (peerShare >= MIN_CHAIN_UNIT_XNO) {
               recipients.push({
-                role: peer.trustState === TRUST_STATES.MINGUERO ? "MINGUERO" : "SEEDER",
-                peerId: peer.peerId,
-                address: peer.wallet,
+                role: item.trustState === TRUST_STATES.MINGUERO ? "MINGUERO" : "SEEDER",
+                peerId: item.peerId,
+                address: item.wallet,
                 amountXno: peerShare
               });
               distributedSeeders = roundChainXno(distributedSeeders + peerShare);
             }
           }
           const dust = roundChainXno(seedersPool - distributedSeeders);
-          if (dust > 0 && hasCreator) {
-            creatorShare = roundChainXno(creatorShare + dust);
+          if (dust > 0) {
+            if (hasCreator) {
+              creatorShare = roundChainXno(creatorShare + dust);
+            } else if (theaterWallet) {
+              theaterShare = roundChainXno(theaterShare + dust);
+            }
           }
         }
 
@@ -242,15 +275,29 @@ export function createPtqviPaymentEngine({
         if (recipients.length === 0) continue;
 
         const batchResult = await executeOnChainBatch(recipients);
-        if (Array.isArray(batchResult) && batchResult.length > 0) {
-          // Descontar los bloques ya liquidados de cada peer
-          for (const peer of eligiblePeers) {
-            peer.unsettledChunks16KB = 0;
+        if (!Array.isArray(batchResult) || batchResult.length === 0) continue;
+
+        // Descontar bloques únicamente si hubo liquidación efectiva (sin perder piezas nuevas en vuelo)
+        const settledPeerIds = new Set(
+          batchResult.map((tx) => tx.peerId).filter(Boolean)
+        );
+        const settledAnySeeder = settledPeerIds.size > 0;
+        const settledAllExpected = batchResult.length >= recipients.length;
+
+        if (settledAllExpected || settledAnySeeder) {
+          for (const item of eligibleSnapshots) {
+            if (settledAllExpected || settledPeerIds.has(item.peerId)) {
+              item.peer.unsettledChunks16KB = Math.max(
+                0,
+                (Number(item.peer.unsettledChunks16KB) || 0) - item.chunksSnapshot
+              );
+            }
           }
-          for (const tx of batchResult) {
-            completedTxs.push({ infoHash, ...tx });
-            events.emit("payout:settled", { infoHash, ...tx });
-          }
+        }
+
+        for (const tx of batchResult) {
+          completedTxs.push({ infoHash, ...tx });
+          events.emit("payout:settled", { infoHash, ...tx });
         }
       }
     } finally {
@@ -263,7 +310,9 @@ export function createPtqviPaymentEngine({
   // Suscribirse automáticamente a recibos entrantes desde wire-handshake.js
   if (wireManager?.events) {
     wireManager.events.on("payment:receipt", (receipt) => {
-      handleIncomingPaymentReceipt(receipt);
+      handleIncomingPaymentReceipt(receipt).catch((err) => {
+        events.emit("receipt:error", { error: err.message });
+      });
     });
   }
 
@@ -274,6 +323,7 @@ export function createPtqviPaymentEngine({
         events.emit("payout:error", { error: err.message });
       });
     }, intervalMs);
+    settlementTimer.unref?.();
   }
 
   function stopAutoSettlement() {
@@ -286,6 +336,7 @@ export function createPtqviPaymentEngine({
   return {
     events,
     setTorrentEconomicPolicy,
+    clearTorrentEconomicPolicy,
     handleIncomingPaymentReceipt,
     notifyPeerWireReceipt,
     settlePendingChunks,
