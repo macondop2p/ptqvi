@@ -185,9 +185,15 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
           const fieldName = nameMatch ? nameMatch[1] : "";
 
           if (filenameMatch && filenameMatch[1]) {
-            const safeFilename = sanitizeUploadFilename(filenameMatch[1]);
+            let safeFilename = sanitizeUploadFilename(filenameMatch[1]);
             fs.mkdirSync(targetDir, { recursive: true });
-            const destPath = path.join(targetDir, safeFilename);
+            let destPath = path.join(targetDir, safeFilename);
+            if (fs.existsSync(destPath)) {
+              const ext = path.extname(safeFilename);
+              const stem = path.basename(safeFilename, ext);
+              safeFilename = `${stem}_${Date.now()}${ext}`;
+              destPath = path.join(targetDir, safeFilename);
+            }
             activeFileStream = fs.createWriteStream(destPath);
             activeFileStream.on("error", fail);
             savedFile = {
@@ -287,6 +293,9 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
         .then(async () => {
           if (settled) return;
           await closeCurrentPart();
+          if (state !== "DONE") {
+            throw new Error("Carga multipart incompleta: falta el delimitador de cierre.");
+          }
           settled = true;
           resolve({ fields, file: savedFile });
         })
@@ -344,13 +353,17 @@ export function startPtqviHttpServer({
       }
     }
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-PTQVI-Token");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, X-PTQVI-Token, X-Admin-Secret"
+    );
   }
 
   function isAuthorizedMutation(req) {
     if (!adminToken) return true;
     const headerToken =
       req.headers["x-ptqvi-token"] ||
+      req.headers["x-admin-secret"] ||
       (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
     return timingSafeTokenMatch(headerToken, adminToken);
   }
@@ -394,12 +407,19 @@ export function startPtqviHttpServer({
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
     const stat = fs.statSync(targetFile);
 
-    res.writeHead(200, {
+    const responseHeaders = {
       "Content-Type": contentType,
       "Content-Length": stat.size,
       "Cache-Control": "no-cache",
       "X-Content-Type-Options": "nosniff"
-    });
+    };
+
+    if (ext === ".html") {
+      responseHeaders["Content-Security-Policy"] =
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*";
+    }
+
+    res.writeHead(200, responseHeaders);
 
     if (req.method === "HEAD") {
       res.end();
@@ -474,7 +494,8 @@ export function startPtqviHttpServer({
 
             if (nodeWallet) {
               const accInfo = await rpcWithTimeout("account_info", { account: nodeWallet });
-              nanoHealth.balanceXno = Number((Number(accInfo.balance || 0) / 1e30).toFixed(6));
+              const microXno = BigInt(accInfo.balance || "0") / 1000000000000000000000000n;
+              nanoHealth.balanceXno = Number(microXno) / 1e6;
             }
           } catch {
             // El nodo RPC aún no responde o excedió 1.5s
@@ -502,7 +523,8 @@ export function startPtqviHttpServer({
             downloadSpeedKB: swarmStats.downloadSpeedKB || 0,
             uploadSpeedKB: swarmStats.uploadSpeedKB || 0,
             uploadSpeedMbps: Number((((swarmStats.uploadSpeedKB || 0) * 8) / 1024).toFixed(2)),
-            downloadSpeedMbps: Number((((swarmStats.downloadSpeedKB || 0) * 8) / 1024).toFixed(2))
+            downloadSpeedMbps: Number((((swarmStats.downloadSpeedKB || 0) * 8) / 1024).toFixed(2)),
+            torrents: swarmStats.torrents || []
           },
           nano: {
             walletAddress: nodeWallet,
@@ -653,6 +675,70 @@ export function startPtqviHttpServer({
           infoHash: added.infoHash,
           name: added.name,
           magnetURI: added.magnetURI
+        });
+        return;
+      }
+
+      /* ------------------------------------------------------------------
+         6B. REPLICACIÓN DIRECTA PAGADA DESDE NANFLIX ADMIN (POST /api/torrents/replicate)
+         ------------------------------------------------------------------ */
+      if (req.method === "POST" && pathname === "/api/torrents/replicate") {
+        if (!seederEngine) {
+          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        const magnet = String(body.magnetURI || body.magnetUri || "").trim();
+        if (!magnet || !magnet.startsWith("magnet:?xt=urn:btih:")) {
+          sendJson(res, 400, { ok: false, error: "magnetURI inválido o ausente." });
+          return;
+        }
+
+        const nodeWallet = nanoBridge?.getActiveWalletAddress
+          ? nanoBridge.getActiveWalletAddress()
+          : "";
+        const txHash = String(body.payment?.txHash || "").trim().toUpperCase();
+
+        if (txHash && nodeWallet && typeof nanoBridge?.verifyOnChainReceipt === "function") {
+          const verification = await nanoBridge.verifyOnChainReceipt(txHash, nodeWallet);
+          if (!verification?.verified) {
+            sendJson(res, 402, {
+              ok: false,
+              error: `El txHash ${txHash} no pudo verificarse on-chain hacia ${nodeWallet}.`
+            });
+            return;
+          }
+          if (typeof nanoBridge?.sweepReceivableBlocks === "function") {
+            nanoBridge.sweepReceivableBlocks().catch(() => {});
+          }
+        }
+
+        const added = await seederEngine.addMagnetToNode(magnet, {
+          role: body.role || "REEL",
+          creatorWallet: body.creatorWallet || ""
+        });
+
+        if (paymentEngine?.setTorrentEconomicPolicy && added?.infoHash) {
+          paymentEngine.setTorrentEconomicPolicy(added.infoHash, {
+            creatorWallet: body.creatorWallet || "",
+            pricePerChunkXno:
+              Number(body.pricePerChunkXno) > 0 ? Number(body.pricePerChunkXno) : undefined,
+            isCommunityFree: !body.creatorWallet
+          });
+        }
+
+        console.log(
+          `[PTQVI REPLICATE] Descarga directa iniciada: "${body.title || added.name}" (${added.infoHash.slice(0, 12)}...) | TX: ${txHash || "ADMIN_AUTH"}`
+        );
+
+        sendJson(res, 200, {
+          ok: true,
+          status: "DOWNLOADING",
+          infoHash: added.infoHash,
+          name: added.name,
+          magnetURI: added.magnetURI,
+          verifiedTxHash: txHash || null
         });
         return;
       }

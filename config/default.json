@@ -26,8 +26,8 @@
     ]
   },
   "nano": {
-    "rpcUrl": "http://127.0.0.1:7076",
-    "nodeWalletAddress": "",
+    "rpcUrl": "https://rpc.nano.to",
+    "nodeWalletAddress": "nano_3t9mdiwpitrn1sqyfdeyq8qnp18wypo89xrqwqbf5emdc5df6ymyx8gm57pf",
     "autoPocketReceivable": true,
     "settlementIntervalMs": 30000
   },
