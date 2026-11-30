@@ -5,12 +5,11 @@
     "trackerWsPort": 8000,
     "apiHttpPort": 9000,
     "corsAllowedOrigins": [
-      "http://localhost:9000",
       "http://localhost",
       "https://localhost",
-      "http://127.0.0.1:9000",
-      "http://127.0.0.1:9000)",
-      "http://127.0.0.1"
+      "http://localhost:9000",
+      "http://127.0.0.1",
+      "http://127.0.0.1:9000"
     ]
   },
   "storage": {
@@ -23,19 +22,25 @@
     "wireChunkBytes": 16384,
     "pricePerPieceXno": "0.0000000001",
     "bootstrapTrackers": [
-      "wss://tracker.openwebtorrent.com",
-      "wss://tracker.btorrent.xyz",
-      "wss://tracker.webtorrent.dev"
+      "wss://tracker.openwebtorrent.com"
     ]
   },
   "nano": {
-    "rpcUrl": "https://rpc.nano.to",
+    "rpcUrl": "https://rainstorm.city/api",
+    "fallbackRpcUrls": [
+      "https://nodes.nanolify.com/0",
+      "https://nano.app/api/rpc",
+      "https://rpc.nano.to"
+    ],
+    "rpcTimeoutMs": 5000,
+    "localRpcTimeoutMs": 2000,
     "nodeWalletAddress": "nano_33jomdfd4okm46nfpychxspuakjg3u6659ipax13cf8qp443mp6etmm9uh3m",
     "autoPocketReceivable": true,
     "settlementIntervalMs": 30000
   },
   "pgp": {
     "adminFingerprint": "43EDF890EE3FA07AA14A42033B17E4464CABCFB8",
+    "nodeFingerprint": "",
     "enforceMitaBlock": true
   }
 }

@@ -5,6 +5,7 @@
 
 import http from "node:http";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -27,6 +28,13 @@ const MIME_TYPES = {
   ".webmanifest": "application/manifest+json; charset=utf-8"
 };
 
+class HttpError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 function sendJson(res, statusCode, payload) {
   if (res.headersSent) return;
   const body = JSON.stringify(payload);
@@ -47,7 +55,7 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
       total += chunk.length;
       if (total > maxBytes) {
         req.destroy();
-        reject(new Error("El cuerpo JSON excede el tamaño máximo permitido."));
+        reject(new HttpError(413, "El cuerpo JSON excede el tamaño máximo permitido."));
         return;
       }
       chunks.push(chunk);
@@ -58,7 +66,7 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf-8")));
       } catch {
-        reject(new Error("JSON inválido en el cuerpo de la petición."));
+        reject(new HttpError(400, "JSON inválido en el cuerpo de la petición."));
       }
     });
 
@@ -72,6 +80,11 @@ function sanitizeUploadFilename(rawName) {
   return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : `rollo_${Date.now()}.bin`;
 }
 
+function isLoopbackAddress(remoteAddress = "") {
+  const addr = String(remoteAddress).trim();
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
 /**
  * Parser streaming de multipart/form-data sin dependencias externas.
  * Escribe el archivo directamente en disco con backpressure real (O(1) de RAM).
@@ -81,7 +94,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
     const contentType = req.headers["content-type"] || "";
     const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
     if (!boundaryMatch) {
-      return reject(new Error("Encabezado Content-Type multipart/form-data inválido."));
+      return reject(new HttpError(400, "Encabezado Content-Type multipart/form-data inválido."));
     }
 
     const boundaryStr = `--${boundaryMatch[1] || boundaryMatch[2]}`;
@@ -95,7 +108,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
     let activeFieldName = "";
     let activeFieldChunks = [];
     let activeFieldBytes = 0;
-    let state = "PREAMBLE"; // PREAMBLE | HEADERS | BODY | DONE
+    let state = "PREAMBLE";
     let carry = Buffer.alloc(0);
     let totalBytes = 0;
     let settled = false;
@@ -172,7 +185,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
           const headerEnd = carry.indexOf(headerSepBuf);
           if (headerEnd === -1) {
             if (carry.length > 65536) {
-              throw new Error("Cabeceras de parte multipart demasiado grandes.");
+              throw new HttpError(400, "Cabeceras de parte multipart demasiado grandes.");
             }
             break;
           }
@@ -220,7 +233,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
               } else if (activeFieldName) {
                 activeFieldBytes += bodyChunk.length;
                 if (activeFieldBytes > 1024 * 1024) {
-                  throw new Error("Campo de formulario multipart excede 1 MB.");
+                  throw new HttpError(413, "Campo de formulario multipart excede 1 MB.");
                 }
                 activeFieldChunks.push(bodyChunk);
               }
@@ -258,7 +271,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
             } else if (activeFieldName) {
               activeFieldBytes += safeChunk.length;
               if (activeFieldBytes > 1024 * 1024) {
-                throw new Error("Campo de formulario multipart excede 1 MB.");
+                throw new HttpError(413, "Campo de formulario multipart excede 1 MB.");
               }
               activeFieldChunks.push(safeChunk);
             }
@@ -275,7 +288,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
       totalBytes += chunk.length;
       if (totalBytes > maxBytes) {
         req.destroy();
-        fail(new Error("El archivo subido supera el límite permitido (2 GB)."));
+        fail(new HttpError(413, "El archivo subido supera el límite permitido (2 GB)."));
         return;
       }
 
@@ -294,7 +307,7 @@ function parseMultipartUpload(req, targetDir, maxBytes = 2 * 1024 * 1024 * 1024)
           if (settled) return;
           await closeCurrentPart();
           if (state !== "DONE") {
-            throw new Error("Carga multipart incompleta: falta el delimitador de cierre.");
+            throw new HttpError(400, "Carga multipart incompleta: falta el delimitador de cierre.");
           }
           settled = true;
           resolve({ fields, file: savedFile });
@@ -340,8 +353,29 @@ export function startPtqviHttpServer({
     ? config.network.allowedOrigins
     : [];
   const resolvedUiDir = path.resolve(uiDir || paths.absUi || DEFAULT_UI_DIR);
-
   const startTimeMs = Date.now();
+
+  // Registro anti-replay de txHash ya utilizados para replicación pagada
+  const dataDir = paths.absData || path.resolve("./data");
+  const consumedTxFile = path.join(dataDir, "consumed-replication-txs.json");
+  const consumedTxHashes = new Set();
+  try {
+    if (fs.existsSync(consumedTxFile)) {
+      const savedList = JSON.parse(fs.readFileSync(consumedTxFile, "utf-8"));
+      if (Array.isArray(savedList)) {
+        savedList.forEach((h) => consumedTxHashes.add(String(h).toUpperCase()));
+      }
+    }
+  } catch {}
+
+  function markTxHashConsumed(txHash) {
+    if (!txHash) return;
+    consumedTxHashes.add(txHash);
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(consumedTxFile, JSON.stringify([...consumedTxHashes], null, 2));
+    } catch {}
+  }
 
   function applyCorsHeaders(req, res) {
     const origin = req.headers.origin;
@@ -359,8 +393,8 @@ export function startPtqviHttpServer({
     );
   }
 
-  function isAuthorizedMutation(req) {
-    if (!adminToken) return true;
+  function hasValidAdminToken(req) {
+    if (!adminToken) return false;
     const headerToken =
       req.headers["x-ptqvi-token"] ||
       req.headers["x-admin-secret"] ||
@@ -368,8 +402,36 @@ export function startPtqviHttpServer({
     return timingSafeTokenMatch(headerToken, adminToken);
   }
 
-  function serveStaticUi(req, res, pathname) {
-    if (!fs.existsSync(resolvedUiDir)) {
+  function isAuthorizedAdminMutation(req) {
+    if (adminToken) {
+      return hasValidAdminToken(req);
+    }
+    // Sin token configurado: permitir solo desde localhost (loopback)
+    return isLoopbackAddress(req.socket?.remoteAddress);
+  }
+
+  async function verifyPaymentWithRetry(txHash, nodeWallet, { maxAttempts = 5, delayMs = 1200 } = {}) {
+    let lastResult = { verified: false, reason: "Sin respuesta del nodo RPC." };
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        lastResult = await nanoBridge.verifyOnChainReceipt(txHash, nodeWallet);
+        if (lastResult?.verified) {
+          return lastResult;
+        }
+      } catch (err) {
+        lastResult = { verified: false, reason: err.message };
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    return lastResult;
+  }
+
+  async function serveStaticUi(req, res, pathname) {
+    try {
+      await fsp.access(resolvedUiDir);
+    } catch {
       sendJson(res, 200, {
         node: config.nodeName || "PTQVI-NODE",
         message: "API PTQVI activa. Coloca los archivos de interfaz gráfica en ./ui/ para abrir La Tulpa."
@@ -380,7 +442,6 @@ export function startPtqviHttpServer({
     const relativePath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
     const resolvedPath = path.resolve(resolvedUiDir, relativePath);
 
-    // Prevenir Path Traversal fuera de resolvedUiDir
     if (resolvedPath !== resolvedUiDir && !resolvedPath.startsWith(resolvedUiDir + path.sep)) {
       res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Acceso denegado.");
@@ -388,16 +449,19 @@ export function startPtqviHttpServer({
     }
 
     let targetFile = resolvedPath;
-    if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
+    let stat = await fsp.stat(targetFile).catch(() => null);
+
+    if (!stat || stat.isDirectory()) {
       if (path.extname(relativePath)) {
         res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(`Recurso estático no encontrado: ${relativePath}`);
         return;
       }
       targetFile = path.join(resolvedUiDir, "index.html");
+      stat = await fsp.stat(targetFile).catch(() => null);
     }
 
-    if (!fs.existsSync(targetFile)) {
+    if (!stat || !stat.isFile()) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Archivo index.html no encontrado en ./ui/.");
       return;
@@ -405,7 +469,6 @@ export function startPtqviHttpServer({
 
     const ext = path.extname(targetFile).toLowerCase();
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
-    const stat = fs.statSync(targetFile);
 
     const responseHeaders = {
       "Content-Type": contentType,
@@ -426,7 +489,14 @@ export function startPtqviHttpServer({
       return;
     }
 
-    fs.createReadStream(targetFile).pipe(res);
+    const stream = fs.createReadStream(targetFile);
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      }
+      res.end();
+    });
+    stream.pipe(res);
   }
 
   async function resolveTorrentFromRequest(req) {
@@ -460,7 +530,7 @@ export function startPtqviHttpServer({
     }
 
     if (!pathname.startsWith("/api")) {
-      serveStaticUi(req, res, pathname);
+      await serveStaticUi(req, res, pathname);
       return;
     }
 
@@ -497,9 +567,7 @@ export function startPtqviHttpServer({
               const microXno = BigInt(accInfo.balance || "0") / 1000000000000000000000000n;
               nanoHealth.balanceXno = Number(microXno) / 1e6;
             }
-          } catch {
-            // El nodo RPC aún no responde o excedió 1.5s
-          }
+          } catch {}
         }
 
         const tulpaState = {
@@ -561,28 +629,118 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         3. VERIFICACIÓN DE TOKEN PARA OPERACIONES DE ESCRITURA
+         3. REPLICACIÓN DIRECTA PAGADA (POST /api/torrents/replicate)
+         Autorizada por pago on-chain verificado (con reintentos RPC) o adminToken
          ------------------------------------------------------------------ */
-      if (req.method !== "GET" && req.method !== "HEAD" && !isAuthorizedMutation(req)) {
-        sendJson(res, 401, { ok: false, error: "Token de administración PTQVI requerido." });
+      if (req.method === "POST" && pathname === "/api/torrents/replicate") {
+        if (!seederEngine) {
+          throw new HttpError(503, "Motor Seeder no inicializado.");
+        }
+
+        const body = await readJsonBody(req);
+        const magnet = String(body.magnetURI || body.magnetUri || body.magnet || "").trim();
+        if (!magnet || !magnet.startsWith("magnet:?xt=urn:btih:")) {
+          throw new HttpError(400, "magnetURI inválido o ausente.");
+        }
+
+        const nodeWallet = nanoBridge?.getActiveWalletAddress
+          ? nanoBridge.getActiveWalletAddress()
+          : "";
+        const txHash = String(body.payment?.txHash || "").trim().toUpperCase();
+        const isAdminBypass = hasValidAdminToken(req);
+
+        if (nodeWallet && !isAdminBypass) {
+          if (!/^[0-9A-F]{64}$/.test(txHash)) {
+            sendJson(res, 402, {
+              ok: false,
+              error: `Pago requerido: envía XNO a ${nodeWallet} y adjunta payment.txHash válido (64 hex).`
+            });
+            return;
+          }
+
+          if (consumedTxHashes.has(txHash)) {
+            sendJson(res, 402, {
+              ok: false,
+              error: `El txHash ${txHash} ya fue utilizado previamente en otra orden de replicación.`
+            });
+            return;
+          }
+
+          if (typeof nanoBridge?.verifyOnChainReceipt !== "function") {
+            throw new HttpError(503, "Puente RPC de verificación Nano no disponible.");
+          }
+
+          const verification = await verifyPaymentWithRetry(txHash, nodeWallet, {
+            maxAttempts: 5,
+            delayMs: 1200
+          });
+
+          if (!verification?.verified) {
+            sendJson(res, 402, {
+              ok: false,
+              error: `El txHash ${txHash} no pudo verificarse hacia ${nodeWallet} (${verification?.reason || "bloque no encontrado o no confirmado en RPC"}).`
+            });
+            return;
+          }
+
+          markTxHashConsumed(txHash);
+
+          if (typeof nanoBridge?.sweepReceivableBlocks === "function") {
+            nanoBridge.sweepReceivableBlocks().catch(() => {});
+          }
+        }
+
+        const added = await seederEngine.addMagnetToNode(magnet, {
+          role: body.role || "REEL",
+          creatorWallet: body.creatorWallet || ""
+        });
+
+        if (paymentEngine?.setTorrentEconomicPolicy && added?.infoHash) {
+          paymentEngine.setTorrentEconomicPolicy(added.infoHash, {
+            creatorWallet: body.creatorWallet || "",
+            pricePerChunkXno:
+              Number(body.pricePerChunkXno) > 0 ? Number(body.pricePerChunkXno) : undefined,
+            isCommunityFree: !body.creatorWallet
+          });
+        }
+
+        console.log(
+          `[PTQVI REPLICATE] Descarga directa iniciada: "${body.title || added.name}" (${added.infoHash.slice(0, 12)}...) | TX: ${txHash || "ADMIN_TOKEN"}`
+        );
+
+        sendJson(res, 200, {
+          ok: true,
+          status: "DOWNLOADING",
+          infoHash: added.infoHash,
+          name: added.name,
+          magnetURI: added.magnetURI,
+          verifiedTxHash: txHash || null
+        });
         return;
       }
 
       /* ------------------------------------------------------------------
-         4. SUBIR Y SEMBRAR ARCHIVO DESDE LA UI O NANFLIX ADMIN (POST /api/upload-seed)
+         4. VERIFICACIÓN DE AUTORIZACIÓN ADMINISTRATIVA PARA MUTACIONES
+         ------------------------------------------------------------------ */
+      if (req.method !== "GET" && req.method !== "HEAD" && !isAuthorizedAdminMutation(req)) {
+        sendJson(res, 401, {
+          ok: false,
+          error: adminToken
+            ? "Token de administración PTQVI requerido."
+            : "Mutación bloqueada: configura PTQVI_ADMIN_TOKEN para acceso remoto."
+        });
+        return;
+      }
+
+      /* ------------------------------------------------------------------
+         5. SUBIR Y SEMBRAR ARCHIVO (POST /api/upload-seed)
          ------------------------------------------------------------------ */
       if (req.method === "POST" && pathname === "/api/upload-seed") {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
+        if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
 
         const torrentsDir = paths.absTorrents || path.resolve("./data/torrents");
         const { fields, file } = await parseMultipartUpload(req, torrentsDir);
-        if (!file) {
-          sendJson(res, 400, { ok: false, error: "No se adjuntó ningún archivo para sembrar." });
-          return;
-        }
+        if (!file) throw new HttpError(400, "No se adjuntó ningún archivo para sembrar.");
 
         try {
           const seeded = await seederEngine.seedLocalFile(file.savedPath, {
@@ -613,22 +771,16 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         5. SEMBRAR ARCHIVO LOCAL EXISTENTE EN DISCO (POST /api/torrents/seed)
+         6. SEMBRAR ARCHIVO LOCAL EXISTENTE EN DISCO (POST /api/torrents/seed)
          ------------------------------------------------------------------ */
       if (
         req.method === "POST" &&
         (pathname === "/api/torrents/seed" || pathname === "/api/torrents/start_seed")
       ) {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
+        if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
 
         const body = await readJsonBody(req);
-        if (!body.filePath) {
-          sendJson(res, 400, { ok: false, error: "El campo 'filePath' es obligatorio." });
-          return;
-        }
+        if (!body.filePath) throw new HttpError(400, "El campo 'filePath' es obligatorio.");
 
         const seeded = await seederEngine.seedLocalFile(body.filePath, {
           name: body.name || "",
@@ -647,23 +799,17 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         6. AÑADIR MAGNET PARA REPLICACIÓN / MINGA (POST /api/torrents/add)
+         7. AÑADIR MAGNET PARA REPLICACIÓN / MINGA (POST /api/torrents/add)
          ------------------------------------------------------------------ */
       if (
         req.method === "POST" &&
         (pathname === "/api/torrents/add" || pathname === "/api/torrents/add_magnet_leech")
       ) {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
+        if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
 
         const body = await readJsonBody(req);
         const magnet = String(body.magnetURI || body.magnetUri || body.magnet || "").trim();
-        if (!magnet) {
-          sendJson(res, 400, { ok: false, error: "El campo 'magnetURI' es obligatorio." });
-          return;
-        }
+        if (!magnet) throw new HttpError(400, "El campo 'magnetURI' es obligatorio.");
 
         const added = await seederEngine.addMagnetToNode(magnet, {
           role: body.role || "REEL",
@@ -680,86 +826,15 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         6B. REPLICACIÓN DIRECTA PAGADA DESDE NANFLIX ADMIN (POST /api/torrents/replicate)
-         ------------------------------------------------------------------ */
-      if (req.method === "POST" && pathname === "/api/torrents/replicate") {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
-
-        const body = await readJsonBody(req);
-        const magnet = String(body.magnetURI || body.magnetUri || "").trim();
-        if (!magnet || !magnet.startsWith("magnet:?xt=urn:btih:")) {
-          sendJson(res, 400, { ok: false, error: "magnetURI inválido o ausente." });
-          return;
-        }
-
-        const nodeWallet = nanoBridge?.getActiveWalletAddress
-          ? nanoBridge.getActiveWalletAddress()
-          : "";
-        const txHash = String(body.payment?.txHash || "").trim().toUpperCase();
-
-        if (txHash && nodeWallet && typeof nanoBridge?.verifyOnChainReceipt === "function") {
-          const verification = await nanoBridge.verifyOnChainReceipt(txHash, nodeWallet);
-          if (!verification?.verified) {
-            sendJson(res, 402, {
-              ok: false,
-              error: `El txHash ${txHash} no pudo verificarse on-chain hacia ${nodeWallet}.`
-            });
-            return;
-          }
-          if (typeof nanoBridge?.sweepReceivableBlocks === "function") {
-            nanoBridge.sweepReceivableBlocks().catch(() => {});
-          }
-        }
-
-        const added = await seederEngine.addMagnetToNode(magnet, {
-          role: body.role || "REEL",
-          creatorWallet: body.creatorWallet || ""
-        });
-
-        if (paymentEngine?.setTorrentEconomicPolicy && added?.infoHash) {
-          paymentEngine.setTorrentEconomicPolicy(added.infoHash, {
-            creatorWallet: body.creatorWallet || "",
-            pricePerChunkXno:
-              Number(body.pricePerChunkXno) > 0 ? Number(body.pricePerChunkXno) : undefined,
-            isCommunityFree: !body.creatorWallet
-          });
-        }
-
-        console.log(
-          `[PTQVI REPLICATE] Descarga directa iniciada: "${body.title || added.name}" (${added.infoHash.slice(0, 12)}...) | TX: ${txHash || "ADMIN_AUTH"}`
-        );
-
-        sendJson(res, 200, {
-          ok: true,
-          status: "DOWNLOADING",
-          infoHash: added.infoHash,
-          name: added.name,
-          magnetURI: added.magnetURI,
-          verifiedTxHash: txHash || null
-        });
-        return;
-      }
-
-      /* ------------------------------------------------------------------
-         7. PAUSAR, REANUDAR O ELIMINAR TORRENT (Rutas planas + REST)
+         8. PAUSAR, REANUDAR O ELIMINAR TORRENT
          ------------------------------------------------------------------ */
       if (
         req.method === "POST" &&
         (pathname === "/api/torrents/pause" || pathname === "/api/torrents/pause_torrent")
       ) {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
-
+        if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
         const { torrent } = await resolveTorrentFromRequest(req);
-        if (!torrent) {
-          sendJson(res, 404, { ok: false, error: "Torrent no encontrado." });
-          return;
-        }
+        if (!torrent) throw new HttpError(404, "Torrent no encontrado.");
 
         torrent.pause();
         sendJson(res, 200, {
@@ -774,16 +849,9 @@ export function startPtqviHttpServer({
         req.method === "POST" &&
         (pathname === "/api/torrents/resume" || pathname === "/api/torrents/resume_torrent")
       ) {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
-
+        if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
         const { torrent } = await resolveTorrentFromRequest(req);
-        if (!torrent) {
-          sendJson(res, 404, { ok: false, error: "Torrent no encontrado." });
-          return;
-        }
+        if (!torrent) throw new HttpError(404, "Torrent no encontrado.");
 
         torrent.resume();
         sendJson(res, 200, {
@@ -799,10 +867,7 @@ export function startPtqviHttpServer({
           (pathname === "/api/torrents/remove" || pathname === "/api/torrents/remove_torrent")) ||
         (req.method === "DELETE" && pathname.startsWith("/api/torrents/"))
       ) {
-        if (!seederEngine) {
-          sendJson(res, 503, { ok: false, error: "Motor Seeder no inicializado." });
-          return;
-        }
+        if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
 
         const body = req.method === "POST" ? await readJsonBody(req) : {};
         const pathHash =
@@ -811,10 +876,7 @@ export function startPtqviHttpServer({
             : "";
         const targetId = body.infoHash || body.magnetURI || pathHash;
 
-        if (!targetId) {
-          sendJson(res, 400, { ok: false, error: "Se requiere 'infoHash' para eliminar la bobina." });
-          return;
-        }
+        if (!targetId) throw new HttpError(400, "Se requiere 'infoHash' para eliminar la bobina.");
 
         const removed = await seederEngine.removeTorrent(targetId, {
           deleteFiles: Boolean(body.deleteFiles)
@@ -824,7 +886,7 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         8. LIQUIDACIÓN Y EMBOLSADO NANO XNO BAJO DEMANDA
+         9. LIQUIDACIÓN Y EMBOLSADO NANO XNO BAJO DEMANDA
          ------------------------------------------------------------------ */
       if (req.method === "POST" && pathname === "/api/nano/settle") {
         const txs = paymentEngine?.settlePendingChunks
@@ -843,7 +905,7 @@ export function startPtqviHttpServer({
       }
 
       /* ------------------------------------------------------------------
-         9. GOBERNANZA PGP: MINGUEROS Y LA MITA (/api/trust/*)
+         10. GOBERNANZA PGP: MINGUEROS Y LA MITA (/api/trust/*)
          ------------------------------------------------------------------ */
       if (req.method === "GET" && pathname === "/api/trust") {
         const summary = trustVerifier?.getTrustSummary ? trustVerifier.getTrustSummary() : {};
@@ -852,10 +914,7 @@ export function startPtqviHttpServer({
       }
 
       if (req.method === "POST" && pathname === "/api/trust/register") {
-        if (!trustVerifier) {
-          sendJson(res, 503, { ok: false, error: "Verificador PGP no inicializado." });
-          return;
-        }
+        if (!trustVerifier) throw new HttpError(503, "Verificador PGP no inicializado.");
         const body = await readJsonBody(req);
         const identity = await trustVerifier.registerPublicKey(body.publicKeyArmored, {
           alias: body.alias || "",
@@ -866,10 +925,7 @@ export function startPtqviHttpServer({
       }
 
       if (req.method === "POST" && pathname === "/api/trust/endorse") {
-        if (!trustVerifier) {
-          sendJson(res, 503, { ok: false, error: "Verificador PGP no inicializado." });
-          return;
-        }
+        if (!trustVerifier) throw new HttpError(503, "Verificador PGP no inicializado.");
         const body = await readJsonBody(req);
         const result = await trustVerifier.submitMingueroEndorsement(body);
         sendJson(res, 200, { ok: true, ...result });
@@ -877,10 +933,7 @@ export function startPtqviHttpServer({
       }
 
       if (req.method === "POST" && pathname === "/api/trust/mita") {
-        if (!trustVerifier) {
-          sendJson(res, 503, { ok: false, error: "Verificador PGP no inicializado." });
-          return;
-        }
+        if (!trustVerifier) throw new HttpError(503, "Verificador PGP no inicializado.");
         const body = await readJsonBody(req);
         const record = trustVerifier.assignMitaSentence(body.pgpFingerprint, {
           reason: body.reason,
@@ -893,12 +946,12 @@ export function startPtqviHttpServer({
 
       sendJson(res, 404, { ok: false, error: `Endpoint no encontrado: ${pathname}` });
     } catch (err) {
-      console.error(`[PTQVI API ERROR] ${req.method} ${pathname}:`, err.message);
-      sendJson(res, 400, { ok: false, error: err.message });
+      const status = err instanceof HttpError ? err.statusCode : 500;
+      console.error(`[PTQVI API ERROR ${status}] ${req.method} ${pathname}:`, err.message);
+      sendJson(res, status, { ok: false, error: err.message });
     }
   });
 
-  // Desactivar timeout estricto de petición para subidas multimedia grandes
   server.requestTimeout = 0;
 
   return new Promise((resolve, reject) => {

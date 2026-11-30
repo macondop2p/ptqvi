@@ -1,6 +1,6 @@
 /* ========================================================================
    PTQVI NODE — CICLO DE VIDA & ORQUESTACIÓN DE INTERFAZ (UI/APP.JS)
-   ubicacion: C:\xampp\htdocs\ptqvi\ui\app.js
+   ubicacion: D:\xampp\htdocs\ptqvi\ui\app.js
    ======================================================================== */
 
 // 1. Tarifa base: 0.0000000001 XNO (1e-10 XNO) = 1e20 RAW por pieza de 16 KB
@@ -32,6 +32,7 @@ window.appState = Object.assign(
       flameYellowAllies: false
     },
     torrents: [],
+    seederLogs: [],
     pgpSummary: {}
   },
   window.appState || {}
@@ -159,6 +160,69 @@ function normalizarTorrentsDesdeApi(rawList) {
 }
 
 /**
+ * Procesa los logs incrementales emitidos por seeder-engine.js hacia consola y panel visual
+ */
+let _lastSeederLogId = 0;
+const UI_VISIBLE_STAGES = new Set([
+  "MAGNET-ADD",
+  "REPLICATING",
+  "WIRE-CONNECT",
+  "METADATA",
+  "DOWNLOAD",
+  "SEEDING",
+  "MAGNET-ERR",
+  "CLIENT",
+  "BEP10"
+]);
+
+function procesarLogsDemonioPtqvi(rawLogs) {
+  if (!Array.isArray(rawLogs) || rawLogs.length === 0) return;
+
+  // Si el demonio se reinició, los IDs vuelven a empezar desde 1
+  const maxIncomingId = rawLogs[rawLogs.length - 1]?.id || 0;
+  if (maxIncomingId < _lastSeederLogId) {
+    _lastSeederLogId = 0;
+  }
+
+  const newLogs = rawLogs.filter((entry) => Number(entry?.id) > _lastSeederLogId);
+  if (newLogs.length === 0) return;
+
+  for (const entry of newLogs) {
+    _lastSeederLogId = Number(entry.id);
+    const stage = String(entry.stage || "SEEDER").toUpperCase();
+    const level = String(entry.level || "info").toLowerCase();
+    const prefix = `[PTQVI NODE // ${stage}]`;
+
+    if (level === "error") {
+      console.error(prefix, entry.message, entry);
+    } else if (level === "warn") {
+      console.warn(prefix, entry.message, entry);
+    } else if (level === "debug") {
+      console.debug(prefix, entry.message, entry);
+    } else {
+      console.log(`%c${prefix}%c ${entry.message}`, "color:#10b981;font-weight:bold", "color:inherit", entry);
+    }
+
+    if (UI_VISIBLE_STAGES.has(stage)) {
+      const uiTipo =
+        level === "error"
+          ? "error"
+          : stage === "SEEDING" || stage === "WIRE-CONNECT"
+          ? "exito"
+          : "info";
+      registrarHandshakeLog(`[${stage}] ${entry.message}`, uiTipo);
+    }
+  }
+
+  window.appState.seederLogs = rawLogs.slice(-60);
+  document.dispatchEvent(
+    new CustomEvent("ptqvi:seeder-logs", {
+      detail: { newLogs, logs: window.appState.seederLogs }
+    })
+  );
+}
+
+/**
  * Selecciona una bobina en el estado global y sincroniza panel de detalles y peers
  */
 function seleccionarTorrent(infoHash, targetTab = null) {
@@ -244,6 +308,8 @@ async function sincronizarConDemonioPtqvi() {
       );
     }
 
+    procesarLogsDemonioPtqvi(torrentsData.logs);
+
     if (statusData.nano?.walletAddress) {
       window.appState.myWallet = statusData.nano.walletAddress;
       localStorage.setItem("nanflix_wallet", statusData.nano.walletAddress);
@@ -304,7 +370,6 @@ function actualizarIndicadoresTulpaDOM() {
 }
 
 function sincronizarTablaTorrentsDOM(torrents) {
-  // Evita doble renderizado: torrents-table.js escucha "ptqvi:torrents-updated"
   document.dispatchEvent(
     new CustomEvent("ptqvi:torrents-updated", { detail: { torrents } })
   );

@@ -18,7 +18,19 @@ const ZERO_FRONTIER = "000000000000000000000000000000000000000000000000000000000
 const DEFAULT_REPRESENTATIVE = "nano_1natrium1o3z5519ifou7xii8crpxpk8y65qmkih8e8bpsjri651oza8imdd";
 const HEX_64_REGEX = /^[0-9A-F]{64}$/;
 const MAX_TRACKED_RECEIVES = 5000;
-const LOGICAL_RPC_ERROR_REGEX = /account not found|bad account|invalid block|insufficient balance|unreceivable|old block/i;
+const LOGICAL_RPC_ERROR_REGEX =
+  /account not found|bad account|invalid block|insufficient balance|unreceivable|old block|fork/i;
+
+const PUBLIC_RPC_FALLBACKS = Object.freeze([
+  "https://rainstorm.city/api",
+  "https://nodes.nanolify.com/0",
+  "https://nano.app/api/rpc",
+  "https://rpc.nano.to"
+]);
+
+function isLocalEndpoint(url) {
+  return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?/i.test(String(url || ""));
+}
 
 /**
  * Convierte un monto decimal XNO (string o number) a BigInt RAW exacto (1 XNO = 10^30 RAW).
@@ -39,7 +51,7 @@ export function xnoToRawBigInt(montoXNO) {
   return BigInt(entero + decimal.padEnd(30, "0").slice(0, 30));
 }
 
-export function rawToXnoNumber(rawStr, decimals = 6) {
+export function rawToXnoNumber(rawStr, decimals = 10) {
   try {
     const raw = BigInt(String(rawStr || "0"));
     if (raw <= 0n) return 0;
@@ -132,24 +144,21 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   const keystorePath = path.resolve(dataDir, "nano-keystore.json");
   const accountIndex = Number.isInteger(config?.nano?.accountIndex) ? config.nano.accountIndex : 0;
 
-  const fallbackEndpoints = config?.nano?.disablePublicFallback
-    ? []
-    : ["https://rpc.nano.to", "https://mynano.ninja/api/node"];
+  const customFallbacks = Array.isArray(config?.nano?.fallbackRpcUrls)
+    ? config.nano.fallbackRpcUrls
+    : PUBLIC_RPC_FALLBACKS;
 
+  const fallbackEndpoints = config?.nano?.disablePublicFallback ? [] : customFallbacks;
+
+  const primaryRpc = String(config?.nano?.rpcUrl || "http://127.0.0.1:7076").trim();
   const rpcEndpoints = Array.from(
-    new Set(
-      [
-        config?.nano?.rpcUrl || "http://127.0.0.1:7076",
-        ...fallbackEndpoints
-      ]
-        .map((u) => String(u || "").trim())
-        .filter(Boolean)
-    )
+    new Set([primaryRpc, ...fallbackEndpoints].map((u) => String(u || "").trim()).filter(Boolean))
   );
 
-  const apiKey = process.env.PTQVI_NANO_RPC_KEY || config?.nano?.apiKey || "";
-  const passphrase = process.env.PTQVI_KEYSTORE_PASS || config?.nano?.passphrase || "";
-  const rpcTimeoutMs = Number(config?.nano?.rpcTimeoutMs) || 10000;
+  const apiKey = String(process.env.PTQVI_NANO_RPC_KEY || config?.nano?.apiKey || "").trim();
+  const passphrase = String(process.env.PTQVI_KEYSTORE_PASS || config?.nano?.passphrase || "");
+  const remoteTimeoutMs = Number(config?.nano?.rpcTimeoutMs) || 5000;
+  const localTimeoutMs = Number(config?.nano?.localRpcTimeoutMs) || 2000;
 
   let txQueue = Promise.resolve();
   const processedReceiveHashes = new Set();
@@ -182,29 +191,39 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   }
 
   /**
-   * Ejecuta una llamada RPC con fallback automático entre nodo local (7076) y nodos públicos,
-   * deteniendo el fallback ante errores lógicos del protocolo Nano (ej. "Account not found").
+   * Ejecuta una llamada RPC con fallback automático entre nodo local y nodos públicos,
+   * adjuntando API Key únicamente al endpoint compatible y registrando fallos/latencia.
    */
   async function callRpc(action, params = {}) {
     let lastError = null;
 
     for (const endpoint of rpcEndpoints) {
+      const isLocal = isLocalEndpoint(endpoint);
+      const timeoutMs = isLocal ? localTimeoutMs : remoteTimeoutMs;
+      const attachApiKey = Boolean(apiKey) && (/nano\.to/i.test(endpoint) || endpoint === primaryRpc);
+      const t0 = Date.now();
+
       try {
         const headers = { "Content-Type": "application/json" };
-        if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+        if (attachApiKey) {
+          headers["Authorization"] = `Bearer ${apiKey}`;
+        }
 
         const res = await fetch(endpoint, {
           method: "POST",
           headers,
           body: JSON.stringify({
             action,
-            ...(apiKey ? { key: apiKey } : {}),
+            ...(attachApiKey ? { key: apiKey } : {}),
             ...params
           }),
-          signal: AbortSignal.timeout(rpcTimeoutMs)
+          signal: AbortSignal.timeout(timeoutMs)
         });
 
-        if (!res.ok) throw new Error(`HTTP ${res.status} en ${endpoint}`);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} (${res.statusText || "error"})`);
+        }
+
         const data = await res.json();
         if (data.error) {
           const rpcErr = new Error(data.error);
@@ -213,14 +232,24 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
           }
           throw rpcErr;
         }
+
+        if (action === "block_info" || action === "process") {
+          console.log(`[PTQVI NANO-RPC] ${action} OK en ${Date.now() - t0} ms via ${endpoint}`);
+        }
         return data;
       } catch (err) {
         lastError = err;
+        const elapsed = Date.now() - t0;
+        if (!isLocal) {
+          console.warn(
+            `[PTQVI NANO-RPC] ${action} falló en ${endpoint} (${elapsed} ms): ${err.message}`
+          );
+        }
         if (err?.isLogicalRpcError) break;
       }
     }
 
-    throw new Error(`Fallo en nodos RPC Nano (${action}): ${lastError?.message}`);
+    throw new Error(`Fallo en nodos RPC Nano (${action}): ${lastError?.message || "sin respuesta"}`);
   }
 
   /**
@@ -253,7 +282,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       const currentBalanceRaw = BigInt(accountInfo.balance || "0");
       if (currentBalanceRaw < rawAmount) {
         throw new Error(
-          `Saldo insuficiente en nodo PTQVI (${rawToXnoNumber(currentBalanceRaw)} XNO < ${amountXno} XNO)`
+          `Saldo insuficiente en nodo PTQVI (${rawToXnoNumber(currentBalanceRaw, 10)} XNO < ${amountXno} XNO)`
         );
       }
 
@@ -307,37 +336,95 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   }
 
   /**
-   * Verifica on-chain mediante 'block_info' si un recibo BEP-10 es auténtico.
+   * Verifica on-chain mediante 'block_info' si un pago / recibo BEP-10 es auténtico.
    */
-  async function verifyOnChainReceipt(txHash, expectedRecipient = "") {
+  async function verifyOnChainReceipt(txHash, expectedRecipient = "", { minAmountXno = 0 } = {}) {
     const cleanHash = String(txHash || "").trim().toUpperCase();
     if (!HEX_64_REGEX.test(cleanHash)) {
-      return { verified: false, amountXno: 0 };
+      return { verified: false, amountXno: 0, reason: "Formato txHash inválido (64 hex)." };
     }
+
+    console.log(`[PTQVI NANO-RPC] Verificando recibo on-chain TX ${cleanHash.slice(0, 14)}...`);
 
     try {
       const info = await callRpc("block_info", { json_block: "true", hash: cleanHash });
-      if (!info || info.confirmed === "false") {
-        return { verified: false, amountXno: 0 };
+      if (!info) {
+        return { verified: false, amountXno: 0, reason: "Respuesta vacía de block_info." };
       }
 
-      const subtype = info.subtype || info.contents?.subtype;
-      const linkAccount = normalizeNanoAddress(info.contents?.link_as_account);
-      const expectedNorm = normalizeNanoAddress(expectedRecipient);
+      if (info.confirmed === false || String(info.confirmed).toLowerCase() === "false") {
+        return { verified: false, amountXno: 0, reason: "Bloque aún sin confirmar/cementar en RPC." };
+      }
 
+      let contents = info.contents;
+      if (typeof contents === "string") {
+        try {
+          contents = JSON.parse(contents);
+        } catch {
+          contents = {};
+        }
+      }
+
+      const subtype = String(info.subtype || contents?.subtype || contents?.type || "").toLowerCase();
       if (subtype !== "send") {
-        return { verified: false, amountXno: 0 };
+        return {
+          verified: false,
+          amountXno: 0,
+          reason: `Subtipo de bloque inválido (${subtype || "desconocido"}, se esperaba send).`
+        };
       }
+
+      let linkAccount = normalizeNanoAddress(contents?.link_as_account);
+      if (!linkAccount && HEX_64_REGEX.test(String(contents?.link || "").toUpperCase())) {
+        try {
+          linkAccount = normalizeNanoAddress(
+            nanocurrency.deriveAddress(String(contents.link).toUpperCase(), { useNanoPrefix: true })
+          );
+        } catch {
+          linkAccount = "";
+        }
+      }
+
+      const expectedNorm = normalizeNanoAddress(expectedRecipient);
       if (expectedNorm && linkAccount !== expectedNorm) {
-        return { verified: false, amountXno: 0 };
+        return {
+          verified: false,
+          amountXno: 0,
+          reason: `Destinatario no coincide (${linkAccount || "vacío"} != ${expectedNorm}).`
+        };
       }
+
+      const amountRaw = BigInt(String(info.amount || "0"));
+      const minRaw = xnoToRawBigInt(minAmountXno);
+      const amountXno = rawToXnoNumber(amountRaw, 10);
+
+      if (amountRaw <= 0n || (minRaw > 0n && amountRaw < minRaw)) {
+        return {
+          verified: false,
+          amountXno,
+          reason: `Monto insuficiente (${amountXno} XNO < ${minAmountXno} XNO).`
+        };
+      }
+
+      console.log(
+        `[PTQVI NANO-RPC] ✔ TX ${cleanHash.slice(0, 14)}... verificada (${amountXno} XNO → ${linkAccount.slice(0, 14)}...)`
+      );
 
       return {
         verified: true,
-        amountXno: rawToXnoNumber(info.amount || "0", 6)
+        amountXno,
+        amountRaw: amountRaw.toString(),
+        sender: normalizeNanoAddress(info.block_account || contents?.account),
+        recipient: linkAccount,
+        reason: "OK"
       };
-    } catch {
-      return { verified: false, amountXno: 0 };
+    } catch (err) {
+      console.error(`[PTQVI NANO-RPC] ✖ Error verificando TX ${cleanHash.slice(0, 14)}...: ${err.message}`);
+      return {
+        verified: false,
+        amountXno: 0,
+        reason: err?.message || "Error consultando block_info en RPC."
+      };
     }
   }
 
@@ -398,7 +485,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         });
 
         const receiveHash = processResp?.hash || hash;
-        const amountXno = rawToXnoNumber(amountBig, 6);
+        const amountXno = rawToXnoNumber(amountBig, 10);
         events.emit("tx:received", { receiveHash, sendHash: cleanHash, address, amountXno });
         return receiveHash;
       } catch (err) {

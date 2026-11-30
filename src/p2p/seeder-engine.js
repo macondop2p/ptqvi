@@ -1,5 +1,5 @@
 /* ========================================================================
-   PTQVI NODE — MOTOR WEBTORRENT PERSISTENTE EN DISCO + BEP-10
+   PTQVI NODE — MOTOR WEBTORRENT PERSISTENTE EN DISCO + BEP-10 + MONITORÍA
    ubicacion: src/p2p/seeder-engine.js
    ======================================================================== */
 
@@ -15,12 +15,27 @@ import { createSeederRegistry, normalizeInfoHash } from "./seeder-registry.js";
 
 const VALID_MAGNET_BTIH_REGEX = /^magnet:\?.*xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)/i;
 const VIDEO_EXT_REGEX = /\.(mp4|webm|mkv|m4v|ogg|mov)$/i;
+const MAX_BROWSER_MONITOR_LOGS = 120;
 
 function extractBtihFromMagnet(magnetURI) {
   const match = String(magnetURI || "")
     .trim()
     .match(VALID_MAGNET_BTIH_REGEX);
   return match ? match[1].toLowerCase() : "";
+}
+
+function buildCanonicalMagnet(btih, { name = "", trackers = [] } = {}) {
+  const params = [`xt=urn:btih:${btih}`];
+  if (name) {
+    params.push(`dn=${encodeURIComponent(name)}`);
+  }
+  for (const tr of trackers) {
+    const cleanTr = String(tr || "").trim();
+    if (cleanTr) {
+      params.push(`tr=${encodeURIComponent(cleanTr)}`);
+    }
+  }
+  return `magnet:?${params.join("&")}`;
 }
 
 function sanitizeFilename(rawName, fallback = "rollo.bin") {
@@ -78,10 +93,9 @@ export function createPtqviSeederEngine({
 
   const localTrackerUrl = `ws://127.0.0.1:${config?.network?.trackerWsPort || 8000}`;
   const bootstrapTrackers = Array.isArray(config?.p2p?.bootstrapTrackers)
-    ? config.p2p.bootstrapTrackers
+    ? config.p2p.bootstrapTrackers.filter((u) => !/tracker\.btorrent\.xyz/i.test(String(u)))
     : [
         "wss://tracker.openwebtorrent.com",
-        "wss://tracker.btorrent.xyz",
         "wss://tracker.webtorrent.dev"
       ];
 
@@ -91,8 +105,38 @@ export function createPtqviSeederEngine({
   const inFlightSeeds = new Map();
   const inFlightMagnets = new Map();
 
+  // Buffer circular de logs estructurados para monitoría desde el navegador (/api/torrents)
+  const monitorLogs = [];
+  let logSeq = 0;
+
+  function pushMonitorLog(level, stage, message, meta = {}) {
+    const entry = {
+      id: ++logSeq,
+      ts: new Date().toISOString(),
+      level,
+      stage,
+      message,
+      ...meta
+    };
+    monitorLogs.push(entry);
+    if (monitorLogs.length > MAX_BROWSER_MONITOR_LOGS) {
+      monitorLogs.shift();
+    }
+    events.emit("log", entry);
+
+    const prefix = `[PTQVI SEEDER // ${stage}]`;
+    if (level === "error") {
+      console.error(prefix, message);
+    } else if (level === "warn") {
+      console.warn(prefix, message);
+    } else {
+      console.log(prefix, message);
+    }
+    return entry;
+  }
+
   client.on("error", (err) => {
-    console.error(`[PTQVI SEEDER ERROR] ${err?.message || err}`);
+    pushMonitorLog("error", "CLIENT", err?.message || String(err));
     events.emit("error", err);
   });
 
@@ -107,44 +151,102 @@ export function createPtqviSeederEngine({
   }
 
   /**
-   * Vincula extensión BEP-10 (nanflix_xno_wire) y contabilidad de 16 KB a cada peer.
+   * Vincula extensión BEP-10 (nanflix_xno_wire), eventos de progreso y contabilidad de 16 KB.
    */
   function attachWireTracking(torrent) {
     if (!torrent || typeof torrent.on !== "function" || torrent._ptqviTracked) return;
     torrent._ptqviTracked = true;
 
     const getHash = () => normalizeInfoHash(torrent.infoHash);
+    let lastProgressMilestone = -1;
+
+    torrent.on("metadata", () => {
+      const h = getHash();
+      pushMonitorLog("info", "METADATA", `Metadatos BEP-9 recibidos para "${torrent.name}" (${(torrent.length / (1024 * 1024)).toFixed(2)} MB).`, {
+        infoHash: h,
+        name: torrent.name,
+        sizeBytes: torrent.length || 0
+      });
+    });
+
+    torrent.on("warning", (warn) => {
+      const h = getHash();
+      const msg = warn?.message || String(warn);
+      if (!/tracker\.btorrent\.xyz/i.test(msg)) {
+        pushMonitorLog("warn", "SWARM-WARN", msg, { infoHash: h });
+      }
+    });
+
+    torrent.on("download", () => {
+      const h = getHash();
+      const pct = Math.floor((torrent.progress || 0) * 100);
+      const milestone = Math.floor(pct / 20) * 20;
+      if (milestone > lastProgressMilestone && milestone > 0 && milestone < 100) {
+        lastProgressMilestone = milestone;
+        pushMonitorLog(
+          "info",
+          "DOWNLOAD",
+          `Descarga "${torrent.name || h.slice(0, 12)}": ${pct}% (${(torrent.downloadSpeed / 1024).toFixed(1)} KB/s | Peers: ${torrent.numPeers}).`,
+          { infoHash: h, progress: pct, numPeers: torrent.numPeers }
+        );
+      }
+    });
+
+    torrent.on("done", () => {
+      const h = getHash();
+      pushMonitorLog(
+        "info",
+        "SEEDING",
+        `✔ Descarga completada al 100%. Sembrando "${torrent.name || h.slice(0, 12)}" en disco.`,
+        { infoHash: h, sizeBytes: torrent.length || 0 }
+      );
+    });
 
     const bindSingleWire = (wire) => {
       if (!wire || wire._ptqviWireBound) return;
       wire._ptqviWireBound = true;
 
+      const h = getHash();
+      const resolvePeerId = () => wire.peerId || wire.remoteAddress || "unknown-peer";
+      const peerLabel = String(resolvePeerId()).slice(0, 16);
+
+      pushMonitorLog(
+        "info",
+        "WIRE-CONNECT",
+        `Túnel P2P/WebRTC abierto con peer ${peerLabel}... en enjambre ${h.slice(0, 12)}...`,
+        { infoHash: h, peerId: resolvePeerId(), type: wire.type || "webrtc" }
+      );
+
       if (wireManager?.Extension) {
         try {
           wire.use(wireManager.Extension);
         } catch (err) {
-          console.warn(`[PTQVI WIRE] No se pudo inyectar extensión BEP-10: ${err.message}`);
+          pushMonitorLog("warn", "BEP10", `No se pudo inyectar extensión BEP-10: ${err.message}`, {
+            infoHash: h
+          });
         }
       }
 
-      const resolvePeerId = () => wire.peerId || wire.remoteAddress || "unknown-peer";
-
       wire.on("upload", (bytes) => {
-        const h = getHash();
-        if (h && bytes > 0 && wireManager?.recordChunkTransfer) {
-          wireManager.recordChunkTransfer(h, resolvePeerId(), "upload", bytes);
+        const currentHash = getHash();
+        if (currentHash && bytes > 0 && wireManager?.recordChunkTransfer) {
+          wireManager.recordChunkTransfer(currentHash, resolvePeerId(), "upload", bytes);
         }
       });
 
       wire.on("download", (bytes) => {
-        const h = getHash();
-        if (h && bytes > 0 && wireManager?.recordChunkTransfer) {
-          wireManager.recordChunkTransfer(h, resolvePeerId(), "download", bytes);
+        const currentHash = getHash();
+        if (currentHash && bytes > 0 && wireManager?.recordChunkTransfer) {
+          wireManager.recordChunkTransfer(currentHash, resolvePeerId(), "download", bytes);
         }
       });
 
       wire.once("close", () => {
         wire._ptqviWireBound = false;
+        pushMonitorLog("debug", "WIRE-CLOSE", `Peer ${peerLabel}... desconectado de ${getHash().slice(0, 12)}...`, {
+          infoHash: getHash(),
+          peerId: resolvePeerId()
+        });
       });
     };
 
@@ -223,8 +325,15 @@ export function createPtqviSeederEngine({
 
       try {
         const built = await buildTorrentBufferFromFile(targetPath, announceTrackers);
-        console.log(
-          `[PTQVI SEEDER] Descriptor BEP-3 generado para "${displayName}" (${(built.fileSize / (1024 * 1024)).toFixed(1)} MB)`
+        if (!built?.torrentBuffer || !(built.torrentBuffer instanceof Uint8Array)) {
+          throw new Error("El generador BEP-3 no devolvió un Buffer .torrent válido.");
+        }
+
+        pushMonitorLog(
+          "info",
+          "BEP3-BUILD",
+          `Descriptor BEP-3 generado para "${displayName}" (${(built.fileSize / (1024 * 1024)).toFixed(1)} MB)`,
+          { infoHash: built.infoHash, sizeBytes: built.fileSize }
         );
 
         const alreadyActive = findActiveTorrent(built.infoHash);
@@ -270,6 +379,7 @@ export function createPtqviSeederEngine({
             return fail("WebTorrent no devolvió una instancia válida al añadir el .torrent.");
           }
 
+          attachWireTracking(torrent);
           torrent.once("error", fail);
 
           const onReady = () => {
@@ -294,8 +404,11 @@ export function createPtqviSeederEngine({
               sizeBytes: torrent.length || built.fileSize
             });
 
-            console.log(
-              `[PTQVI SEEDER] Sembrando "${displayName}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`
+            pushMonitorLog(
+              "info",
+              "SEEDING",
+              `Sembrando "${displayName}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`,
+              { infoHash, numPeers: torrent.numPeers }
             );
             events.emit("torrent:seeding", saved);
 
@@ -327,7 +440,7 @@ export function createPtqviSeederEngine({
   /**
    * Descarga y re-siembra un magnetURI remoto en el almacenamiento persistente del nodo.
    */
-  function addMagnetToNode(magnetURI, { role = "REEL", creatorWallet = "" } = {}) {
+  function addMagnetToNode(magnetURI, { role = "REEL", creatorWallet = "", name = "" } = {}) {
     const cleanMagnet = String(magnetURI || "").trim();
     const btih = extractBtihFromMagnet(cleanMagnet);
 
@@ -355,11 +468,17 @@ export function createPtqviSeederEngine({
       attachWireTracking(existing);
       return Promise.resolve({
         infoHash: existingHash,
-        name: existing.name || stored?.name || "Rollo Activo",
+        name: existing.name || stored?.name || name || "Rollo Activo",
         magnetURI: existing.magnetURI || cleanMagnet,
         torrent: existing
       });
     }
+
+    // Reconstrucción canónica para evitar fallos de parseo de magnet-uri / arr2hex en Node v26
+    const canonicalMagnet = buildCanonicalMagnet(btih, {
+      name: String(name || "").trim(),
+      trackers: announceTrackers
+    });
 
     const task = new Promise((resolve, reject) => {
       fs.mkdirSync(absTorrentsDir, { recursive: true });
@@ -368,12 +487,22 @@ export function createPtqviSeederEngine({
       const fail = (err) => {
         if (settled) return;
         settled = true;
+        pushMonitorLog("error", "MAGNET-ERR", `Fallo en enjambre ${btih.slice(0, 12)}: ${err?.message || err}`, {
+          infoHash: btih
+        });
         reject(err instanceof Error ? err : new Error(String(err)));
       };
 
+      pushMonitorLog(
+        "info",
+        "MAGNET-ADD",
+        `Buscando peers en ${announceTrackers.length} tracker(s) para ${btih.slice(0, 12)}...`,
+        { infoHash: btih, trackers: announceTrackers }
+      );
+
       let torrent;
       try {
-        torrent = client.add(cleanMagnet, {
+        torrent = client.add(canonicalMagnet, {
           path: absTorrentsDir,
           announce: announceTrackers
         });
@@ -385,6 +514,7 @@ export function createPtqviSeederEngine({
         return fail("WebTorrent no pudo inicializar el torrent desde el enlace magnético.");
       }
 
+      attachWireTracking(torrent);
       torrent.once("error", fail);
 
       const onReady = () => {
@@ -392,7 +522,7 @@ export function createPtqviSeederEngine({
         settled = true;
 
         const infoHash = normalizeInfoHash(torrent.infoHash) || btih;
-        const safeFileName = sanitizeFilename(torrent.name, `Rollo_${infoHash.slice(0, 8)}`);
+        const safeFileName = sanitizeFilename(torrent.name || name, `Rollo_${infoHash.slice(0, 8)}`);
         const files = Array.isArray(torrent.files) ? torrent.files : [];
         const primaryFile =
           files.find((f) => VIDEO_EXT_REGEX.test(f.name)) ||
@@ -404,16 +534,19 @@ export function createPtqviSeederEngine({
 
         const saved = finalizeAndPersist(torrent, {
           infoHash,
-          name: torrent.name || safeFileName,
+          name: torrent.name || name || safeFileName,
           filePath: resolvedFilePath,
-          magnetURI: torrent.magnetURI || cleanMagnet,
+          magnetURI: canonicalMagnet,
           creatorWallet: cleanCreator,
           role,
           sizeBytes: torrent.length || 0
         });
 
-        console.log(
-          `[PTQVI SEEDER] Descargando/Replicando "${saved.name}" (${infoHash.slice(0, 12)}...)`
+        pushMonitorLog(
+          "info",
+          "REPLICATING",
+          `Descargando/Replicando "${saved.name}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`,
+          { infoHash, numPeers: torrent.numPeers, sizeBytes: saved.sizeBytes }
         );
         events.emit("torrent:added", saved);
 
@@ -456,7 +589,7 @@ export function createPtqviSeederEngine({
           try {
             fs.rmSync(absFile, { recursive: true, force: true });
           } catch (err) {
-            console.warn(`[PTQVI SEEDER] No se pudo borrar archivo residual: ${err.message}`);
+            pushMonitorLog("warn", "CLEANUP", `No se pudo borrar archivo residual: ${err.message}`);
           }
         }
       };
@@ -468,9 +601,10 @@ export function createPtqviSeederEngine({
 
       client.remove(target, { destroyStore: deleteFiles }, (err) => {
         if (err) {
-          console.warn(`[PTQVI SEEDER] Aviso retirando torrent: ${err.message}`);
+          pushMonitorLog("warn", "REMOVE", `Aviso retirando torrent: ${err.message}`);
         }
         cleanupStoredPath();
+        pushMonitorLog("info", "REMOVED", `Bobina retirada del enjambre: ${normalizedHash.slice(0, 12)}...`);
         events.emit("torrent:removed", { infoHash: normalizedHash });
         resolve(true);
       });
@@ -505,19 +639,20 @@ export function createPtqviSeederEngine({
         } else if (entry.magnetURI && extractBtihFromMagnet(entry.magnetURI)) {
           await addMagnetToNode(entry.magnetURI, {
             role: entry.role,
-            creatorWallet: entry.creatorWallet
+            creatorWallet: entry.creatorWallet,
+            name: entry.name
           });
           restored++;
         }
       } catch (err) {
-        console.warn(`[PTQVI SEEDER] No se pudo restaurar "${entry.name}": ${err.message}`);
+        pushMonitorLog("warn", "RESTORE", `No se pudo restaurar "${entry.name}": ${err.message}`);
       }
     }
     return restored;
   }
 
   /**
-   * Telemetría detallada de enjambres activos para la API HTTP y la interfaz de La Tulpa.
+   * Telemetría detallada de enjambres activos y logs recientes para la API HTTP y el navegador.
    */
   function getSwarmTelemetry() {
     const torrents = client.torrents
@@ -529,13 +664,18 @@ export function createPtqviSeederEngine({
           ? wireManager.getSwarmSnapshot(hash)
           : [];
 
+        const sizeBytes = t.length || meta.sizeBytes || 0;
+        const downloadedBytes = t.downloaded || 0;
+
         return {
           infoHash: hash,
           name: t.name || meta.name || hash.slice(0, 12),
           role: meta.role || "REEL",
           magnetURI: meta.magnetURI || t.magnetURI || "",
           creatorWallet: meta.creatorWallet || "",
-          sizeBytes: t.length || meta.sizeBytes || 0,
+          sizeBytes,
+          sizeMB: Number((sizeBytes / (1024 * 1024)).toFixed(2)),
+          downloadedMB: Number((downloadedBytes / (1024 * 1024)).toFixed(2)),
           progress: Number(((t.progress || 0) * 100).toFixed(1)),
           done: Boolean(t.done || t.progress >= 1),
           numPeers: t.numPeers || 0,
@@ -543,7 +683,7 @@ export function createPtqviSeederEngine({
           downloadSpeedKB: Number(((t.downloadSpeed || 0) / 1024).toFixed(1)),
           uploadSpeedKB: Number(((t.uploadSpeed || 0) / 1024).toFixed(1)),
           uploadedChunks16KB: Math.round((t.uploaded || 0) / WIRE_CHUNK_BYTES),
-          downloadedChunks16KB: Math.round((t.downloaded || 0) / WIRE_CHUNK_BYTES),
+          downloadedChunks16KB: Math.round(downloadedBytes / WIRE_CHUNK_BYTES),
           paused: Boolean(t.paused),
           peers: peersSnapshot
         };
@@ -555,7 +695,8 @@ export function createPtqviSeederEngine({
       totalPeers: torrents.reduce((acc, item) => acc + item.numPeers, 0),
       downloadSpeedKB: Number(((client.downloadSpeed || 0) / 1024).toFixed(1)),
       uploadSpeedKB: Number(((client.uploadSpeed || 0) / 1024).toFixed(1)),
-      torrents
+      torrents,
+      logs: monitorLogs.slice(-30)
     };
   }
 
@@ -578,6 +719,7 @@ export function createPtqviSeederEngine({
     removeTorrent,
     restorePersistedTorrents,
     getSwarmTelemetry,
+    getRecentLogs: () => [...monitorLogs],
     stop
   };
 }

@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node bin/ptqvi-cli.js start",
-    "dev": "node --watch bin/ptqvi-cli.js start"
+    "dev": "node --watch bin/ptqvi-cli.js start",
+    "postinstall": "node scripts/patch-webtorrent.js"
   },
   "dependencies": {
     "bittorrent-tracker": "^11.2.3",
