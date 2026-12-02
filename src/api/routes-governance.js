@@ -1,0 +1,223 @@
+/* ========================================================================
+   PTQVI NODE — ENDPOINTS REST DE TELEMETRÍA, NANO XNO Y GOBERNANZA PGP
+   ubicacion: src/api/routes-governance.js
+   ======================================================================== */
+
+import { HttpError, sendJson, readJsonBody } from "./http-utils.js";
+
+const RPC_HEALTH_CACHE_TTL_MS = 2000;
+
+function withTimeout(promise, ms, label = "RPC timeout") {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => reject(new Error(label)), ms);
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
+
+export function createGovernanceRoutesHandler({
+  config = {},
+  startTimeMs = Date.now(),
+  tracker = null,
+  seederEngine = null,
+  paymentEngine = null,
+  nanoBridge = null,
+  trustVerifier = null
+}) {
+  let cachedNanoHealth = null;
+  let cachedNanoHealthAt = 0;
+
+  async function queryNanoHealth(nodeWallet) {
+    const now = Date.now();
+    if (cachedNanoHealth && now - cachedNanoHealthAt < RPC_HEALTH_CACHE_TTL_MS) {
+      return cachedNanoHealth;
+    }
+
+    const health = {
+      connected: false,
+      blocksChecked: 0,
+      blocksUnchecked: 0,
+      balanceXno: 0
+    };
+
+    if (!nanoBridge?.callRpc) {
+      return health;
+    }
+
+    const calls = [withTimeout(nanoBridge.callRpc("block_count"), 1500, "block_count timeout")];
+    if (nodeWallet) {
+      calls.push(
+        withTimeout(
+          nanoBridge.callRpc("account_info", { account: nodeWallet }),
+          1500,
+          "account_info timeout"
+        )
+      );
+    }
+
+    const [blockRes, accountRes] = await Promise.allSettled(calls);
+
+    if (blockRes?.status === "fulfilled" && blockRes.value) {
+      health.connected = true;
+      health.blocksChecked = Number(blockRes.value.count || 0);
+      health.blocksUnchecked = Number(blockRes.value.unchecked || 0);
+    }
+
+    if (accountRes?.status === "fulfilled" && accountRes.value) {
+      health.connected = true;
+      try {
+        const microXno = BigInt(accountRes.value.balance || "0") / 1000000000000000000000000n;
+        health.balanceXno = Number(microXno) / 1e6;
+      } catch {
+        health.balanceXno = 0;
+      }
+    }
+
+    cachedNanoHealth = health;
+    cachedNanoHealthAt = now;
+    return health;
+  }
+
+  async function handlePublicGovernanceRoutes(req, res, pathname) {
+    if (req.method === "GET" && (pathname === "/api/status" || pathname === "/api/health")) {
+      const trackerStats = tracker?.getStats ? tracker.getStats() : { running: false };
+      const swarmStats = seederEngine?.getSwarmTelemetry
+        ? seederEngine.getSwarmTelemetry()
+        : { running: false };
+      const trustStats = trustVerifier?.getTrustSummary ? trustVerifier.getTrustSummary() : {};
+      const nodeWallet = nanoBridge?.getActiveWalletAddress
+        ? nanoBridge.getActiveWalletAddress()
+        : "";
+
+      const nanoHealth = await queryNanoHealth(nodeWallet);
+      const rawPerChunk16KB = String(
+        config?.nano?.rawPerChunk16KB ||
+          config?.economics?.rawPerChunk16KB ||
+          "100000000000000000000"
+      );
+
+      const tulpaState = {
+        stoneWebTorrent: Boolean(swarmStats.running),
+        stoneNanoRpc: Boolean(nanoHealth.connected),
+        stonePgp: Boolean(trustStats.adminFingerprint),
+        flameBlueRouting: Boolean(trackerStats.running && swarmStats.running),
+        flameYellowAllies: Number(swarmStats.totalPeers || 0) > 0
+      };
+
+      sendJson(res, 200, {
+        ok: true,
+        nodeName: config.nodeName || "PTQVI-NODE",
+        platform: `${process.platform}-${process.arch}`,
+        uptimeSeconds: Math.floor((Date.now() - startTimeMs) / 1000),
+        tulpa: tulpaState,
+        tracker: trackerStats,
+        p2p: {
+          activeTorrents: swarmStats.activeTorrents || 0,
+          connectedPeers: swarmStats.totalPeers || 0,
+          downloadSpeedKB: swarmStats.downloadSpeedKB || 0,
+          uploadSpeedKB: swarmStats.uploadSpeedKB || 0,
+          uploadSpeedMbps: Number((((swarmStats.uploadSpeedKB || 0) * 8) / 1024).toFixed(2)),
+          downloadSpeedMbps: Number((((swarmStats.downloadSpeedKB || 0) * 8) / 1024).toFixed(2)),
+          torrents: swarmStats.torrents || []
+        },
+        nano: {
+          walletAddress: nodeWallet,
+          rawPerChunk16KB,
+          ...nanoHealth
+        },
+        pgp: trustStats
+      });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/trust") {
+      const summary = trustVerifier?.getTrustSummary ? trustVerifier.getTrustSummary() : {};
+      sendJson(res, 200, { ok: true, ...summary });
+      return true;
+    }
+
+    return false;
+  }
+
+  async function handleAdminGovernanceRoutes(req, res, pathname) {
+    if (req.method === "POST" && pathname === "/api/nano/settle") {
+      const txs = paymentEngine?.settlePendingChunks
+        ? await paymentEngine.settlePendingChunks()
+        : [];
+      cachedNanoHealthAt = 0;
+      sendJson(res, 200, { ok: true, settledCount: txs.length, transactions: txs });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/nano/pocket") {
+      const pocketed = nanoBridge?.sweepReceivableBlocks
+        ? await nanoBridge.sweepReceivableBlocks()
+        : 0;
+      cachedNanoHealthAt = 0;
+      sendJson(res, 200, { ok: true, pocketedCount: pocketed });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/trust/register") {
+      if (!trustVerifier) throw new HttpError(503, "Verificador PGP no inicializado.");
+      const body = await readJsonBody(req);
+      if (!body.publicKeyArmored) {
+        throw new HttpError(400, "El campo 'publicKeyArmored' es obligatorio.");
+      }
+
+      try {
+        const identity = await trustVerifier.registerPublicKey(body.publicKeyArmored, {
+          alias: String(body.alias || "").trim(),
+          initialRole: body.initialRole
+        });
+        sendJson(res, 200, { ok: true, identity });
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/trust/endorse") {
+      if (!trustVerifier) throw new HttpError(503, "Verificador PGP no inicializado.");
+      const body = await readJsonBody(req);
+      try {
+        const result = await trustVerifier.submitMingueroEndorsement(body);
+        sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/trust/mita") {
+      if (!trustVerifier) throw new HttpError(503, "Verificador PGP no inicializado.");
+      const body = await readJsonBody(req);
+      const cleanFingerprint = String(body.pgpFingerprint || "").replace(/\s+/g, "").toUpperCase();
+      if (!/^[A-F0-9]{40}$/.test(cleanFingerprint)) {
+        throw new HttpError(400, "Huella PGP inválida: se requieren 40 caracteres hexadecimales.");
+      }
+
+      try {
+        const record = trustVerifier.assignMitaSentence(cleanFingerprint, {
+          reason: body.reason,
+          requiredChunks16KB: Math.max(1, Math.floor(Number(body.requiredChunks16KB) || 65536)),
+          targetInfoHashes: Array.isArray(body.targetInfoHashes) ? body.targetInfoHashes : []
+        });
+        sendJson(res, 200, { ok: true, record });
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  return {
+    handlePublicGovernanceRoutes,
+    handleAdminGovernanceRoutes
+  };
+}

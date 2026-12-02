@@ -36,13 +36,13 @@ function calcularPiezas16KBPeer(peerObj) {
  *
  * Si existe una bobina seleccionada (selectedInfoHash), filtra sus peers; si no, lista todo el enjambre.
  */
-function recopilarPeersActivosUnificados(filterInfoHash = "") {
+function recopilarPeersActivosUnificados(filterInfoHash) {
   const unificados = new Map();
-  const targetHash = String(
-    filterInfoHash || window.appState?.selectedInfoHash || ""
-  )
-    .trim()
-    .toLowerCase();
+  const rawHash =
+    filterInfoHash !== undefined
+      ? filterInfoHash
+      : window.appState?.selectedInfoHash || "";
+  const targetHash = String(rawHash || "").trim().toLowerCase();
 
   // 1. Fuente primaria: Enjambres activos del demonio PTQVI
   const torrents = Array.isArray(window.appState?.torrents)
@@ -117,17 +117,11 @@ function recopilarPeersActivosUnificados(filterInfoHash = "") {
 }
 
 /**
- * Renderiza la tabla de peers delegando al Web Component NanflixDetailsPanel
- * o escribiendo directamente sobre #peers-table-body.
+ * Renderiza la tabla enriquecida de peers sobre #peers-table-body
+ * (con soporte de rol PGP, pendiente de liquidación y copia rápida de wallet XNO).
  */
-function renderizarTablaPeers(filterInfoHash = "") {
+function renderizarTablaPeers(filterInfoHash) {
   const listaPeers = recopilarPeersActivosUnificados(filterInfoHash);
-  const panelComponent = document.querySelector("nanflix-details-panel");
-
-  if (panelComponent && typeof panelComponent.actualizarPeersTabla === "function") {
-    panelComponent.actualizarPeersTabla(listaPeers);
-  }
-
   const tbody = document.getElementById("peers-table-body");
   if (!tbody) return;
 
@@ -143,6 +137,11 @@ function renderizarTablaPeers(filterInfoHash = "") {
         if (navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(wallet);
         }
+        const prevText = copyBtn.textContent;
+        copyBtn.textContent = "✓";
+        setTimeout(() => {
+          copyBtn.textContent = prevText;
+        }, 1200);
         window.registrarHandshakeLog?.("📋 Dirección Nano del peer copiada.", "exito");
       } catch {
         // Fallback silencioso
@@ -157,7 +156,11 @@ function renderizarTablaPeers(filterInfoHash = "") {
     const td = document.createElement("td");
     td.colSpan = 3;
     td.className = "p-4 text-center text-slate-400";
-    td.textContent = window.appState?.selectedInfoHash
+    const activeHash =
+      filterInfoHash !== undefined
+        ? filterInfoHash
+        : window.appState?.selectedInfoHash || "";
+    td.textContent = activeHash
       ? "No hay peers conectados en la bobina seleccionada."
       : "No hay peers ni billeteras registradas en el enjambre actual.";
     emptyRow.appendChild(td);
@@ -199,10 +202,13 @@ function renderizarTablaPeers(filterInfoHash = "") {
       tdPeer.appendChild(badge);
     }
 
-    // 2. Piezas de 16 KB
+    // 2. Piezas de 16 KB (totales y pendientes de corte XNO)
     const tdPiezas = document.createElement("td");
     tdPiezas.className = "p-2 text-amber-400 font-bold font-mono";
-    tdPiezas.textContent = `${peer.piezas} pzs`;
+    tdPiezas.textContent =
+      peer.unsettledChunks16KB > 0
+        ? `${peer.piezas} pzs (${peer.unsettledChunks16KB} pend.)`
+        : `${peer.piezas} pzs`;
 
     // 3. Wallet Nano (o aviso de bloqueo por La Mita)
     const tdWallet = document.createElement("td");
@@ -212,13 +218,14 @@ function renderizarTablaPeers(filterInfoHash = "") {
       : "p-2 text-emerald-400 font-mono";
 
     if (peer.wallet) {
+      const normalizedWallet = peer.wallet.toLowerCase().replace(/^xrb_/, "nano_");
       const shortWallet =
-        peer.wallet.length > 24
-          ? `${peer.wallet.slice(0, 12)}...${peer.wallet.slice(-6)}`
-          : peer.wallet;
+        normalizedWallet.length > 24
+          ? `${normalizedWallet.slice(0, 12)}...${normalizedWallet.slice(-6)}`
+          : normalizedWallet;
 
       const walletSpan = document.createElement("span");
-      walletSpan.title = peer.wallet;
+      walletSpan.title = normalizedWallet;
       walletSpan.textContent = isSanctioned
         ? `${shortWallet} (BLOQUEADO POR MITA)`
         : shortWallet;
@@ -226,7 +233,7 @@ function renderizarTablaPeers(filterInfoHash = "") {
 
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
-      copyBtn.setAttribute("data-copy-peer-wallet", peer.wallet);
+      copyBtn.setAttribute("data-copy-peer-wallet", normalizedWallet);
       copyBtn.title = "Copiar dirección Nano";
       copyBtn.className =
         "ml-2 bg-slate-800 hover:bg-slate-700 text-cyan-400 px-1.5 py-0.5 rounded border border-slate-700/80";
@@ -251,7 +258,7 @@ function renderizarTablaPeers(filterInfoHash = "") {
 // Compatibilidad opcional si algún contenedor usa <nanflix-peerwallets>
 if (!customElements.get("nanflix-peerwallets")) {
   class NanflixPeerWallets extends HTMLElement {
-    renderizar(_peers, infoHash = "") {
+    renderizar(_peers, infoHash) {
       renderizarTablaPeers(infoHash);
     }
   }
@@ -260,11 +267,14 @@ if (!customElements.get("nanflix-peerwallets")) {
 
 // Sincronización reactiva cuando llega nueva telemetría o se selecciona otra bobina
 document.addEventListener("ptqvi:torrents-updated", () => {
-  renderizarTablaPeers();
+  const tabPeers = document.getElementById("tab-content-peers");
+  if (tabPeers && !tabPeers.classList.contains("hidden")) {
+    renderizarTablaPeers();
+  }
 });
 
 document.addEventListener("ptqvi:torrent-selected", (e) => {
-  const infoHash = e.detail?.infoHash || "";
+  const infoHash = e.detail?.infoHash ?? "";
   renderizarTablaPeers(infoHash);
 });
 

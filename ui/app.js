@@ -1,14 +1,16 @@
 /* ========================================================================
    PTQVI NODE — CICLO DE VIDA & ORQUESTACIÓN DE INTERFAZ (UI/APP.JS)
-   ubicacion: D:\xampp\htdocs\ptqvi\ui\app.js
+   ubicacion: ui/app.js
    ======================================================================== */
 
-// 1. Tarifa base: 0.0000000001 XNO (1e-10 XNO) = 1e20 RAW por pieza de 16 KB
-const RAW_POR_PIEZA = 100000000000000000000n;
+// 1. Tarifa base por defecto: 0.0000000001 XNO (1e-10 XNO) = 1e20 RAW por pieza de 16 KB
+const DEFAULT_RAW_POR_PIEZA = 100000000000000000000n;
 const RAW_PER_XNO = 1000000000000000000000000000000n; // 10^30 raw = 1 XNO
 const PTQVI_API_BASE = window.PTQVI_API_BASE || "/api";
+const MAX_DOM_LOG_LINES = 200;
 
-window.RAW_POR_PIEZA = RAW_POR_PIEZA;
+let activeRawPorPieza = DEFAULT_RAW_POR_PIEZA;
+window.RAW_POR_PIEZA = activeRawPorPieza;
 
 window.appState = Object.assign(
   {
@@ -22,7 +24,7 @@ window.appState = Object.assign(
     montoAcumulado: 0,
     currentFilter: "todos",
     selectedInfoHash: "",
-    activeDetailTab: "resumen",
+    activeDetailTab: "reproductor",
     precioPorPiezaXNO: 0.0000000001,
     tulpa: {
       stoneWebTorrent: false,
@@ -48,6 +50,12 @@ window.p2pStats = Object.assign(
   window.p2pStats || {}
 );
 
+function toSafeBigIntChunks(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0n;
+  return BigInt(Math.round(num));
+}
+
 /**
  * Conversión exacta de BigInt (raw) a string/number XNO sin desbordar Number.MAX_SAFE_INTEGER
  */
@@ -68,9 +76,12 @@ function rawToXnoNumber(rawBigInt, decimals = 10) {
 }
 
 /**
- * Helper HTTP para comunicarse con el demonio PTQVI (src/api/http-server.js)
+ * Helper HTTP con timeout controlado para comunicarse con el demonio PTQVI (src/api/http-server.js)
  */
-async function ptqviApiRequest(endpoint, { method = "GET", body = null, headers: extraHeaders = {} } = {}) {
+async function ptqviApiRequest(
+  endpoint,
+  { method = "GET", body = null, headers: extraHeaders = {}, timeoutMs } = {}
+) {
   const headers = { ...extraHeaders };
   const adminToken =
     window.appState?.adminToken || localStorage.getItem("ptqvi_admin_token") || "";
@@ -78,12 +89,17 @@ async function ptqviApiRequest(endpoint, { method = "GET", body = null, headers:
     headers["X-PTQVI-Token"] = adminToken;
   }
 
-  const options = { method, headers };
+  const isFormData = typeof FormData !== "undefined" && body instanceof FormData;
+  const effectiveTimeout = Number(timeoutMs) || (isFormData ? 60000 : 8000);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), effectiveTimeout);
+
+  const options = { method, headers, signal: controller.signal };
   if (body !== null) {
     if (typeof body === "string") {
       headers["Content-Type"] = headers["Content-Type"] || "application/json";
       options.body = body;
-    } else if (body instanceof FormData) {
+    } else if (isFormData) {
       options.body = body;
     } else {
       headers["Content-Type"] = "application/json";
@@ -91,12 +107,23 @@ async function ptqviApiRequest(endpoint, { method = "GET", body = null, headers:
     }
   }
 
-  const response = await fetch(`${PTQVI_API_BASE}${endpoint}`, options);
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || data.ok === false) {
-    throw new Error(data.error || `HTTP ${response.status}`);
+  try {
+    const response = await fetch(`${PTQVI_API_BASE}${endpoint}`, options);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok === false) {
+      const err = new Error(data.error || `HTTP ${response.status}`);
+      err.status = response.status;
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error(`Tiempo de espera agotado (${effectiveTimeout}ms) en ${endpoint}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  return data;
 }
 
 /**
@@ -121,7 +148,14 @@ async function iniciarServiciosNanoWallet(walletOverride = null) {
         "exito"
       );
     }
-  } catch {
+  } catch (err) {
+    if (err?.status === 401) {
+      registrarHandshakeLog(
+        "🔒 Token administrativo requerido para ejecutar auto-pocket remoto.",
+        "error"
+      );
+      return;
+    }
     const passphrase = window.appState?.passphrase || "";
     if (walletActiva && typeof window.reclamarPendientesNano === "function") {
       window.reclamarPendientesNano(walletActiva, passphrase);
@@ -142,9 +176,10 @@ function normalizarTorrentsDesdeApi(rawList) {
       t.done === true ? 1 : rawProgress > 1 ? rawProgress / 100 : rawProgress;
 
     const upChunks = Number(t.uploadedChunks16KB) || 0;
+    const downChunks = Number(t.downloadedChunks16KB) || 0;
     const isFreeCommunity = !t.creatorWallet;
     const shareNumerator = isFreeCommunity ? 9n : 3n;
-    const estRaw = (RAW_POR_PIEZA * BigInt(Math.round(upChunks)) * shareNumerator) / 10n;
+    const estRaw = (activeRawPorPieza * toSafeBigIntChunks(upChunks) * shareNumerator) / 10n;
 
     return {
       ...t,
@@ -153,7 +188,7 @@ function normalizarTorrentsDesdeApi(rawList) {
       downloadSpeed: Number(t.downloadSpeed) || (Number(t.downloadSpeedKB) || 0) * 1024,
       uploadSpeed: Number(t.uploadSpeed) || (Number(t.uploadSpeedKB) || 0) * 1024,
       uploadedBytes: Number(t.uploadedBytes) || upChunks * 16384,
-      downloadedBytes: Number(t.downloadedBytes) || (Number(t.downloadedChunks16KB) || 0) * 16384,
+      downloadedBytes: Number(t.downloadedBytes) || downChunks * 16384,
       estimatedEarningsXNO: rawToXnoNumber(estRaw, 10)
     };
   });
@@ -178,7 +213,6 @@ const UI_VISIBLE_STAGES = new Set([
 function procesarLogsDemonioPtqvi(rawLogs) {
   if (!Array.isArray(rawLogs) || rawLogs.length === 0) return;
 
-  // Si el demonio se reinició, los IDs vuelven a empezar desde 1
   const maxIncomingId = rawLogs[rawLogs.length - 1]?.id || 0;
   if (maxIncomingId < _lastSeederLogId) {
     _lastSeederLogId = 0;
@@ -200,7 +234,12 @@ function procesarLogsDemonioPtqvi(rawLogs) {
     } else if (level === "debug") {
       console.debug(prefix, entry.message, entry);
     } else {
-      console.log(`%c${prefix}%c ${entry.message}`, "color:#10b981;font-weight:bold", "color:inherit", entry);
+      console.log(
+        `%c${prefix}%c ${entry.message}`,
+        "color:#10b981;font-weight:bold",
+        "color:inherit",
+        entry
+      );
     }
 
     if (UI_VISIBLE_STAGES.has(stage)) {
@@ -229,9 +268,14 @@ function seleccionarTorrent(infoHash, targetTab = null) {
   const normalized = String(infoHash || "").trim().toLowerCase();
   if (!normalized) return;
 
-  window.appState.selectedInfoHash = normalized;
   const torrentObj =
     window.appState.torrents.find((t) => t.infoHash === normalized) || null;
+
+  if (!torrentObj && window.appState.torrents.length > 0) {
+    window.appState.selectedInfoHash = "";
+  } else {
+    window.appState.selectedInfoHash = normalized;
+  }
 
   const panelComponent = document.querySelector("nanflix-details-panel");
   if (panelComponent) {
@@ -244,10 +288,10 @@ function seleccionarTorrent(infoHash, targetTab = null) {
 
   const peersComponent = document.querySelector("nanflix-peerwallets");
   if (peersComponent && typeof peersComponent.renderizar === "function") {
-    peersComponent.renderizar(torrentObj?.peers || [], normalized);
+    peersComponent.renderizar(torrentObj?.peers || [], torrentObj ? normalized : "");
   }
 
-  if (targetTab) {
+  if (targetTab && torrentObj) {
     cambiarTabDetalle(targetTab);
   }
 }
@@ -272,7 +316,7 @@ function cambiarTabDetalle(tabName) {
     }
   }
 
-  const tabBtn = document.querySelector(`[data-detail-tab="${cleanTab}"]`);
+  const tabBtn = document.querySelector(`[data-tab="${cleanTab}"]`);
   if (tabBtn && typeof tabBtn.click === "function") {
     tabBtn.click();
   }
@@ -281,18 +325,43 @@ function cambiarTabDetalle(tabName) {
 /**
  * Sincroniza estado completo desde el demonio PTQVI (/api/status + /api/torrents)
  */
-let _pollIntervalId = null;
+let _pollTimerId = null;
 let _isSyncing = false;
+
+function programarSiguienteSincronizacion(delayMs = 3000) {
+  if (_pollTimerId) clearTimeout(_pollTimerId);
+  _pollTimerId = setTimeout(() => {
+    if (document.visibilityState === "visible") {
+      sincronizarConDemonioPtqvi();
+    } else {
+      programarSiguienteSincronizacion(3000);
+    }
+  }, delayMs);
+}
 
 async function sincronizarConDemonioPtqvi() {
   if (_isSyncing) return;
   _isSyncing = true;
+  let nextPollMs = 3000;
 
   try {
     const [statusData, torrentsData] = await Promise.all([
       ptqviApiRequest("/status"),
       ptqviApiRequest("/torrents")
     ]);
+
+    if (statusData.nano?.rawPerChunk16KB) {
+      try {
+        const parsedRaw = BigInt(String(statusData.nano.rawPerChunk16KB));
+        if (parsedRaw > 0n) {
+          activeRawPorPieza = parsedRaw;
+          window.RAW_POR_PIEZA = parsedRaw;
+          window.appState.precioPorPiezaXNO = rawToXnoNumber(parsedRaw, 10);
+        }
+      } catch {
+        // Mantiene tarifa por defecto si no es BigInt válido
+      }
+    }
 
     const wasDisconnected = !window.appState.apiConnected;
     window.appState.apiConnected = true;
@@ -324,19 +393,19 @@ async function sincronizarConDemonioPtqvi() {
     let totalIngresosRaw = 0n;
 
     for (const t of window.appState.torrents) {
-      const up = Number(t.uploadedChunks16KB) || 0;
-      const down = Number(t.downloadedChunks16KB) || 0;
+      const up = Math.max(0, Number(t.uploadedChunks16KB) || 0);
+      const down = Math.max(0, Number(t.downloadedChunks16KB) || 0);
       const shareNum = t.creatorWallet ? 3n : 9n; // 30% con creador, 90% obra libre
 
       totalUpChunks += up;
       totalDownChunks += down;
-      totalIngresosRaw += (RAW_POR_PIEZA * BigInt(Math.round(up)) * shareNum) / 10n;
+      totalIngresosRaw += (activeRawPorPieza * toSafeBigIntChunks(up) * shareNum) / 10n;
     }
 
     window.p2pStats.chunksEnviados = totalUpChunks;
     window.p2pStats.ingresosRaw = totalIngresosRaw;
     window.p2pStats.chunksRecibidos = totalDownChunks;
-    window.p2pStats.gastosRaw = RAW_POR_PIEZA * BigInt(Math.round(totalDownChunks));
+    window.p2pStats.gastosRaw = activeRawPorPieza * toSafeBigIntChunks(totalDownChunks);
 
     actualizarIndicadoresTulpaDOM();
     actualizarMetricasLiquidacion();
@@ -350,9 +419,11 @@ async function sincronizarConDemonioPtqvi() {
       registrarHandshakeLog(`⚠️ Conexión perdida con demonio PTQVI: ${err.message}`, "error");
     }
     window.appState.apiConnected = false;
+    nextPollMs = 6000;
     actualizarIndicadoresTulpaDOM();
   } finally {
     _isSyncing = false;
+    programarSiguienteSincronizacion(nextPollMs);
   }
 }
 
@@ -388,19 +459,14 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   await sincronizarConDemonioPtqvi();
   await iniciarServiciosNanoWallet();
-
-  if (_pollIntervalId) clearInterval(_pollIntervalId);
-  _pollIntervalId = setInterval(() => {
-    if (document.visibilityState === "visible") {
-      sincronizarConDemonioPtqvi();
-    }
-  }, 3000);
 });
 
 document.addEventListener("ptqvi:torrent-selected", (e) => {
   const { infoHash, tab } = e.detail || {};
-  if (infoHash) {
-    seleccionarTorrent(infoHash, tab || null);
+  if (!infoHash) return;
+  const normalized = String(infoHash).trim().toLowerCase();
+  if (window.appState.selectedInfoHash !== normalized || tab) {
+    seleccionarTorrent(normalized, tab || null);
   }
 });
 
@@ -411,9 +477,9 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.addEventListener("beforeunload", () => {
-  if (_pollIntervalId) {
-    clearInterval(_pollIntervalId);
-    _pollIntervalId = null;
+  if (_pollTimerId) {
+    clearTimeout(_pollTimerId);
+    _pollTimerId = null;
   }
 });
 
@@ -473,16 +539,19 @@ function sincronizarAppState() {
  */
 function registrarTransaccionP2P(infoHash, tipo, piezas) {
   const numPiezas = Number(piezas) || 0;
-  if (!infoHash || numPiezas <= 0) return;
+  const cleanHash = String(infoHash || "").trim().toLowerCase();
+  if (!cleanHash || !Number.isFinite(numPiezas) || numPiezas <= 0) return;
 
   const piezasEscaladas = BigInt(Math.round(numPiezas * 1000000));
+  const torrentMeta = window.appState.torrents.find((t) => t.infoHash === cleanHash);
+  const shareNumerator = torrentMeta && !torrentMeta.creatorWallet ? 9n : 3n;
 
   if (tipo === "upload") {
-    const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas * 3n) / 10000000n;
+    const deltaRaw = (activeRawPorPieza * piezasEscaladas * shareNumerator) / 10000000n;
     window.p2pStats.chunksEnviados += numPiezas;
     window.p2pStats.ingresosRaw += deltaRaw;
   } else if (tipo === "download") {
-    const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas) / 1000000n;
+    const deltaRaw = (activeRawPorPieza * piezasEscaladas) / 1000000n;
     window.p2pStats.chunksRecibidos += numPiezas;
     window.p2pStats.gastosRaw += deltaRaw;
   } else {
@@ -490,15 +559,15 @@ function registrarTransaccionP2P(infoHash, tipo, piezas) {
   }
 
   if (typeof window.registrarTransaccionBD === "function") {
-    window.registrarTransaccionBD(infoHash, tipo, numPiezas);
+    window.registrarTransaccionBD(cleanHash, tipo, numPiezas);
   } else if (
     typeof window.obtenerBDTorrents === "function" &&
     typeof window.guardarBDTorrents === "function"
   ) {
     const db = window.obtenerBDTorrents();
-    if (!db[infoHash]) {
-      db[infoHash] = {
-        infoHash,
+    if (!db[cleanHash]) {
+      db[cleanHash] = {
+        infoHash: cleanHash,
         gastoTotal: 0,
         gananciaTotal: 0,
         piezasRecibidas: 0,
@@ -507,14 +576,14 @@ function registrarTransaccionP2P(infoHash, tipo, piezas) {
         gananciaRaw: "0"
       };
     }
-    const reg = db[infoHash];
+    const reg = db[cleanHash];
     if (tipo === "download") {
-      const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas) / 1000000n;
+      const deltaRaw = (activeRawPorPieza * piezasEscaladas) / 1000000n;
       reg.piezasRecibidas = (Number(reg.piezasRecibidas) || 0) + numPiezas;
       reg.gastoRaw = (BigInt(reg.gastoRaw || "0") + deltaRaw).toString();
       reg.gastoTotal = rawToXnoNumber(BigInt(reg.gastoRaw), 10);
     } else {
-      const deltaRaw = (RAW_POR_PIEZA * piezasEscaladas * 3n) / 10000000n;
+      const deltaRaw = (activeRawPorPieza * piezasEscaladas * shareNumerator) / 10000000n;
       reg.piezasEnviadas = (Number(reg.piezasEnviadas) || 0) + numPiezas;
       reg.gananciaRaw = (BigInt(reg.gananciaRaw || "0") + deltaRaw).toString();
       reg.gananciaTotal = rawToXnoNumber(BigInt(reg.gananciaRaw), 10);
@@ -582,6 +651,10 @@ function registrarHandshakeLog(msg, tipo = "info") {
         : "text-slate-400";
     div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
     log.appendChild(div);
+
+    while (log.children.length > MAX_DOM_LOG_LINES) {
+      log.removeChild(log.firstChild);
+    }
     log.scrollTop = log.scrollHeight;
   }
 }

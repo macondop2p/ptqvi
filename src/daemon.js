@@ -19,7 +19,7 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const DEFAULT_CONFIG_PATH = path.resolve(ROOT_DIR, "config/default.json");
 
 let _globalGuardsInstalled = false;
-let _daemonBooted = false;
+let _activeBootsInProgress = 0;
 
 function installProcessGuards() {
   if (_globalGuardsInstalled) return;
@@ -27,7 +27,7 @@ function installProcessGuards() {
 
   process.on("uncaughtException", (err) => {
     const detail = err?.stack || String(err);
-    if (!_daemonBooted) {
+    if (_activeBootsInProgress > 0) {
       console.error(`[PTQVI FATAL] Error crítico durante el arranque:\n${detail}`);
       process.exit(1);
     }
@@ -50,8 +50,9 @@ function parseValidPort(value, fallback) {
 }
 
 export function loadConfig(overrides = {}) {
-  const configPath = overrides.configPath
-    ? path.resolve(overrides.configPath)
+  const rawConfigPath = overrides.configPath || process.env.PTQVI_CONFIG || "";
+  const configPath = rawConfigPath
+    ? path.resolve(String(rawConfigPath).trim())
     : DEFAULT_CONFIG_PATH;
 
   if (!fs.existsSync(configPath)) {
@@ -61,67 +62,104 @@ export function loadConfig(overrides = {}) {
   const raw = fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, "");
   const base = JSON.parse(raw);
 
+  const apiHttpPort = parseValidPort(
+    overrides.apiHttpPort ?? process.env.PTQVI_HTTP_PORT,
+    base.network?.apiHttpPort || 9000
+  );
+  const trackerWsPort = parseValidPort(
+    overrides.trackerWsPort ?? process.env.PTQVI_TRACKER_PORT,
+    base.network?.trackerWsPort || 8000
+  );
+
+  if (apiHttpPort === trackerWsPort) {
+    throw new Error(
+      `Conflicto de puertos: apiHttpPort y trackerWsPort no pueden usar el mismo puerto (${apiHttpPort}).`
+    );
+  }
+
   const customDataDir = overrides.dataDir ? String(overrides.dataDir).trim() : "";
+  const customTorrentsDir = overrides.torrentsDir
+    ? String(overrides.torrentsDir).trim()
+    : customDataDir
+    ? path.join(customDataDir, "torrents")
+    : "";
+  const customStateFile = overrides.stateFile
+    ? String(overrides.stateFile).trim()
+    : customDataDir
+    ? path.join(customDataDir, "node-state.json")
+    : "";
+  const customUiDir = overrides.uiDir ? String(overrides.uiDir).trim() : "";
 
   return {
     ...base,
+    nodeName: String(overrides.nodeName || process.env.PTQVI_NODE_NAME || base.nodeName || "PTQVI-NODE").trim(),
     network: {
       ...base.network,
-      apiHttpPort: parseValidPort(overrides.apiHttpPort, base.network?.apiHttpPort || 9000),
-      trackerWsPort: parseValidPort(overrides.trackerWsPort, base.network?.trackerWsPort || 8000)
+      host: String(overrides.host || process.env.PTQVI_HOST || base.network?.host || "0.0.0.0").trim(),
+      apiHttpPort,
+      trackerWsPort
     },
     storage: {
       ...base.storage,
-      ...(customDataDir
-        ? {
-            dataDir: customDataDir,
-            torrentsDir: overrides.torrentsDir || path.join(customDataDir, "torrents")
-          }
-        : {})
+      ...(customDataDir ? { dataDir: customDataDir } : {}),
+      ...(customTorrentsDir ? { torrentsDir: customTorrentsDir } : {}),
+      ...(customStateFile ? { stateFile: customStateFile } : {}),
+      ...(customUiDir ? { uiDir: customUiDir } : {})
     }
   };
 }
 
-function ensureStorageDirs(storageConfig) {
+function ensureStorageDirs(storageConfig = {}) {
   const absData = path.resolve(ROOT_DIR, storageConfig.dataDir || "./data");
   const absTorrents = path.resolve(ROOT_DIR, storageConfig.torrentsDir || "./data/torrents");
-  const absUi = path.resolve(ROOT_DIR, "ui");
+  const absStateFile = path.resolve(ROOT_DIR, storageConfig.stateFile || "./data/node-state.json");
+  const absUi = path.resolve(ROOT_DIR, storageConfig.uiDir || "./ui");
 
   fs.mkdirSync(absData, { recursive: true });
   fs.mkdirSync(absTorrents, { recursive: true });
+  fs.mkdirSync(path.dirname(absStateFile), { recursive: true });
 
   return {
     absRoot: ROOT_DIR,
     absData,
     absTorrents,
+    absStateFile,
     absUi
   };
 }
 
+async function safeStopResource(label, fn) {
+  if (typeof fn !== "function") return;
+  try {
+    await fn();
+  } catch (err) {
+    console.warn(`[PTQVI DAEMON WARN] Error deteniendo ${label}: ${err?.message || err}`);
+  }
+}
+
 export async function startPtqviDaemon(overrides = {}) {
   installProcessGuards();
-  _daemonBooted = false;
-
-  const config = loadConfig(overrides);
-  const paths = ensureStorageDirs(config.storage);
-
-  console.log("=========================================================");
-  console.log(` PTQVI NODE // ${config.nodeName}`);
-  console.log(` Plataforma: ${process.platform} (${process.arch}) | Node ${process.version}`);
-  console.log(` Wire BEP-10: ${EXTENSION_NAME} | Almacenamiento: ${paths.absTorrents}`);
-  console.log("=========================================================");
+  _activeBootsInProgress++;
 
   let tracker = null;
   let seederEngine = null;
   let httpServer = null;
   let paymentEngine = null;
   let nanoBridge = null;
+  let wireManager = null;
+  let trustVerifier = null;
 
   try {
+    const config = loadConfig(overrides);
+    const paths = ensureStorageDirs(config.storage);
+
     // 1. Verificador PGP (Web of Trust, Mingueros y La Mita)
-    const trustVerifier = createPtqviTrustVerifier({
+    trustVerifier = createPtqviTrustVerifier({
       dataDir: paths.absData,
-      adminFingerprint: config.pgp?.adminFingerprint
+      adminFingerprint: config.pgp?.adminFingerprint,
+      ...(config.pgp?.adminPublicKeyArmored
+        ? { adminPublicKeyArmored: config.pgp.adminPublicKeyArmored }
+        : {})
     });
 
     // 2. Puente On-Chain Nano (RPC + Firma Ed25519 + Auto-Pocket)
@@ -130,11 +168,20 @@ export async function startPtqviDaemon(overrides = {}) {
       dataDir: paths.absData
     });
 
+    nanoBridge.events.on("tx:error", ({ recipient, sendHash, error }) => {
+      console.warn(
+        `[PTQVI NANO WARN] Error TX (${recipient || sendHash || "desconocido"}): ${error}`
+      );
+    });
+
     // 3. Gestor Wire BEP-10 (nanflix_xno_wire + contabilidad 16 KB)
-    const wireManager = createPtqviWireManager({
+    wireManager = createPtqviWireManager({
       getNodeIdentity: () => ({
         wallet: nanoBridge.getActiveWalletAddress(),
-        pgpFingerprint: config.pgp?.nodeFingerprint || "",
+        pgpFingerprint:
+          config.pgp?.nodeFingerprint ||
+          trustVerifier.getTrustSummary?.()?.adminFingerprint ||
+          "",
         trustState: TRUST_STATES.MINGUERO
       }),
       resolvePeerTrust: (fp) => trustVerifier.resolvePeerTrust(fp)
@@ -155,7 +202,12 @@ export async function startPtqviDaemon(overrides = {}) {
       wireManager,
       config,
       executeOnChainBatch: (recipients) => nanoBridge.executeOnChainBatch(recipients),
-      verifyOnChainReceipt: (txHash, recipient) => nanoBridge.verifyOnChainReceipt(txHash, recipient)
+      verifyOnChainReceipt: (txHash, recipient, opts) =>
+        nanoBridge.verifyOnChainReceipt(txHash, recipient, opts)
+    });
+
+    paymentEngine.events.on("payout:error", ({ error }) => {
+      console.warn(`[PTQVI PAYOUT WARN] Error en ciclo de liquidación: ${error}`);
     });
 
     // 5. Tracker WebSocket WebRTC (Puerto 8000)
@@ -173,6 +225,10 @@ export async function startPtqviDaemon(overrides = {}) {
       config
     });
 
+    seederEngine.events.on("error", (err) => {
+      console.warn(`[PTQVI SEEDER WARN] ${err?.message || err}`);
+    });
+
     // 7. Servidor HTTP API + Interfaz Web de La Tulpa (Puerto 9000)
     httpServer = await startPtqviHttpServer({
       config,
@@ -185,7 +241,16 @@ export async function startPtqviDaemon(overrides = {}) {
       trustVerifier
     });
 
-    _daemonBooted = true;
+    const activeWallet = nanoBridge.getActiveWalletAddress() || "(sin wallet configurada)";
+    console.log("=========================================================");
+    console.log(` PTQVI NODE // ${config.nodeName}`);
+    console.log(` Plataforma   : ${process.platform} (${process.arch}) | Node ${process.version}`);
+    console.log(` API / UI     : http://${config.network.host}:${config.network.apiHttpPort}`);
+    console.log(` Tracker WS   : ws://${config.network.host}:${config.network.trackerWsPort}`);
+    console.log(` Wire BEP-10  : ${EXTENSION_NAME}`);
+    console.log(` Wallet Nodo  : ${activeWallet}`);
+    console.log(` Almacén      : ${paths.absTorrents}`);
+    console.log("=========================================================");
 
     // 8. Restauración aislada de bobinas persistidas en disco
     try {
@@ -214,12 +279,16 @@ export async function startPtqviDaemon(overrides = {}) {
 
       process.off("SIGINT", onSignal);
       process.off("SIGTERM", onSignal);
+      process.off("SIGBREAK", onSignal);
 
-      paymentEngine?.stopAutoSettlement();
-      nanoBridge?.stopAutoPocket();
-      if (httpServer) await httpServer.stop();
-      if (seederEngine) await seederEngine.stop();
-      if (tracker) await tracker.stop();
+      paymentEngine?.stopAutoSettlement?.();
+      nanoBridge?.stopAutoPocket?.();
+
+      await safeStopResource("HTTP Server", () => httpServer?.stop?.());
+      await safeStopResource("Seeder Engine", () => seederEngine?.stop?.());
+      await safeStopResource("Tracker WS", () => tracker?.stop?.());
+      await safeStopResource("Wire Manager", () => wireManager?.stop?.());
+      await safeStopResource("Trust Verifier", () => trustVerifier?.flush?.());
     };
 
     const onSignal = async () => {
@@ -242,6 +311,7 @@ export async function startPtqviDaemon(overrides = {}) {
 
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);
+    process.on("SIGBREAK", onSignal);
 
     return {
       config,
@@ -259,10 +329,14 @@ export async function startPtqviDaemon(overrides = {}) {
     // Reversión limpia si algún servicio falló durante el arranque
     paymentEngine?.stopAutoSettlement?.();
     nanoBridge?.stopAutoPocket?.();
-    if (httpServer) await httpServer.stop().catch(() => {});
-    if (seederEngine) await seederEngine.stop().catch(() => {});
-    if (tracker) await tracker.stop().catch(() => {});
+    await safeStopResource("HTTP Server", () => httpServer?.stop?.());
+    await safeStopResource("Seeder Engine", () => seederEngine?.stop?.());
+    await safeStopResource("Tracker WS", () => tracker?.stop?.());
+    await safeStopResource("Wire Manager", () => wireManager?.stop?.());
+    await safeStopResource("Trust Verifier", () => trustVerifier?.flush?.());
     throw bootErr;
+  } finally {
+    _activeBootsInProgress = Math.max(0, _activeBootsInProgress - 1);
   }
 }
 

@@ -58,22 +58,21 @@ class NanflixTorrentsTable extends HTMLElement {
         const magnet = copyBtn.getAttribute("data-copy-magnet") || "";
         if (magnet) {
           try {
-            if (navigator.clipboard?.writeText) {
-              await navigator.clipboard.writeText(magnet);
-            } else {
-              const helper = document.createElement("textarea");
-              helper.value = magnet;
-              helper.setAttribute("readonly", "");
-              helper.style.position = "fixed";
-              helper.style.opacity = "0";
-              document.body.appendChild(helper);
-              helper.select();
-              document.execCommand("copy");
-              helper.remove();
+            if (!navigator.clipboard?.writeText) {
+              throw new Error("Clipboard API no disponible");
             }
+            await navigator.clipboard.writeText(magnet);
+            const prev = copyBtn.textContent;
+            copyBtn.textContent = "✓";
+            setTimeout(() => {
+              copyBtn.textContent = prev;
+            }, 1200);
             window.registrarHandshakeLog?.("📋 Magnet Link copiado al portapapeles.", "exito");
           } catch {
-            window.registrarHandshakeLog?.("⚠️ No se pudo copiar el Magnet Link.", "error");
+            window.registrarHandshakeLog?.(
+              "⚠️ Portapapeles bloqueado por el navegador; copia desde el inspector.",
+              "error"
+            );
           }
         }
         return;
@@ -83,7 +82,6 @@ class NanflixTorrentsTable extends HTMLElement {
       if (menuBtn) {
         const infoHash = menuBtn.getAttribute("data-context-trigger") || "";
         this._seleccionarFila(infoHash, false);
-        // opciones-der.js intercepta [data-context-trigger] en document; respaldo directo si no está cargado
         if (typeof window.mostrarContextMenu === "function") {
           window.mostrarContextMenu(e, infoHash);
         }
@@ -123,7 +121,7 @@ class NanflixTorrentsTable extends HTMLElement {
       }
     });
 
-    // Selección visual al abrir menú contextual (delegado en opciones-der.js a nivel document)
+    // Selección visual al abrir menú contextual
     tbody.addEventListener("contextmenu", (e) => {
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
@@ -159,7 +157,6 @@ class NanflixTorrentsTable extends HTMLElement {
     if (torrent.done === true) return 100;
     const raw = Number(torrent.progress);
     if (!Number.isFinite(raw) || raw <= 0) return 0;
-    // Soporta tanto escala 0..100 (API PTQVI) como escala legacy 0..1
     const pct = raw <= 1 && !torrent.done ? raw * 100 : raw;
     return Math.min(100, Math.max(0, pct));
   }
@@ -198,13 +195,10 @@ class NanflixTorrentsTable extends HTMLElement {
     const filtrados = allTorrents.filter((t) => {
       const pct = this._normalizarPorcentaje(t);
       const isDone = Boolean(t.done) || pct >= 100;
-      const uploadedChunks =
-        Number(t.uploadedChunks16KB) ||
-        Math.round((Number(t.uploadedBytes || t.uploaded || 0)) / 16384);
       const role = String(t.role || "").toUpperCase();
 
       if (activeFilter === "descargando") return !isDone;
-      if (activeFilter === "sembrando") return isDone || uploadedChunks > 0;
+      if (activeFilter === "sembrando") return isDone;
       if (activeFilter === "pausados") return Boolean(t.paused);
       if (activeFilter === "manifiestos") return role === "CATALOG_MANIFEST";
       return true;
@@ -236,15 +230,18 @@ class NanflixTorrentsTable extends HTMLElement {
       const isPaused = Boolean(t.paused);
       const isSeeding = Boolean(t.done) || pctNum >= 100;
       const isManifest = String(t.role || "").toUpperCase() === "CATALOG_MANIFEST";
+      const isLicensed = Boolean(t.creatorWallet);
+      const boothShareRatio = isLicensed ? 0.3 : 0.9;
 
       const uploadedChunks16KB = Number.isFinite(Number(t.uploadedChunks16KB))
         ? Number(t.uploadedChunks16KB)
         : (Number(t.uploadedBytes || t.uploaded || 0)) / 16384;
 
+      const gananciaPiezaCabina = tarifaPieza * boothShareRatio;
       const gananciaEstXNO =
         typeof t.estimatedEarningsXNO === "number"
           ? t.estimatedEarningsXNO
-          : uploadedChunks16KB * tarifaPieza;
+          : uploadedChunks16KB * gananciaPiezaCabina;
 
       const tr = document.createElement("tr");
       tr.setAttribute("data-infohash", infoHash);
@@ -330,10 +327,13 @@ class NanflixTorrentsTable extends HTMLElement {
       tdGastoPieza.className = "p-2.5 text-rose-400";
       tdGastoPieza.textContent = `${tarifaPieza.toFixed(5)} XNO`;
 
-      // 8. Ganancia / Pieza (16 KB)
+      // 8. Ganancia Neta Cabina / Pieza (30% licenciada / 90% libre)
       const tdGananciaPieza = document.createElement("td");
       tdGananciaPieza.className = "p-2.5 text-amber-400";
-      tdGananciaPieza.textContent = `${tarifaPieza.toFixed(5)} XNO`;
+      tdGananciaPieza.title = isLicensed
+        ? "Reparto cabina: 30% (obra con creador registrado)"
+        : "Reparto cabina: 90% (obra libre comunitaria)";
+      tdGananciaPieza.textContent = `${gananciaPiezaCabina.toFixed(6)} XNO`;
 
       // 9. Ganancias Estimadas
       const tdGananciaEst = document.createElement("td");
@@ -345,7 +345,7 @@ class NanflixTorrentsTable extends HTMLElement {
       tdSaldo.className = "p-2.5 text-cyan-400";
       tdSaldo.textContent = `${saldoGlobal.toFixed(4)} XNO`;
 
-      // 11. Botón de menú contextual (soporte táctil y accesibilidad)
+      // 11. Botón de menú contextual
       const tdAcciones = document.createElement("td");
       tdAcciones.className = "p-2.5 text-right";
 

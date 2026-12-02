@@ -1,6 +1,6 @@
 /* ========================================================================
    PTQVI NODE — COMPONENTE WEB DEL PANEL DE DETALLES (BATCHED & BLINDADO)
-   ubicacion: C:\xampp\htdocs\ptqvi\ui\components\details-panel.js
+   ubicacion: ui/components/details-panel.js
    ======================================================================== */
 
 class NanflixDetailsPanel extends HTMLElement {
@@ -10,6 +10,7 @@ class NanflixDetailsPanel extends HTMLElement {
     this._batchTimer = null;
     this._liquidando = false;
     this._maxLogEntries = 100;
+    this._selectedTorrent = null;
     this._pendingStats = {
       recibidos: 0,
       gastos: 0,
@@ -59,16 +60,37 @@ class NanflixDetailsPanel extends HTMLElement {
       </div>
 
       <div class="flex-grow p-3 overflow-y-auto">
-        <!-- TAB 1: REPRODUCTOR -->
-        <div id="tab-content-reproductor" role="tabpanel" class="tab-content h-full flex items-center justify-center">
+        <!-- TAB 1: REPRODUCTOR E INSPECTOR DE BOBINA -->
+        <div
+          id="tab-content-reproductor"
+          role="tabpanel"
+          aria-labelledby="tab-btn-reproductor"
+          class="tab-content h-full flex flex-col sm:flex-row items-center justify-center gap-3">
           <video id="video-player" controls playsinline class="max-h-full max-w-full rounded bg-black hidden"></video>
+          <div id="torrent-inspector-card" class="hidden w-full max-w-2xl bg-slate-950 border border-slate-800 rounded p-3 font-mono text-xs space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span id="inspector-title" class="text-slate-100 font-bold truncate">Sin selección</span>
+              <span id="inspector-policy" class="px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-800/60 shrink-0"></span>
+            </div>
+            <div class="text-slate-400 truncate">
+              InfoHash: <span id="inspector-infohash" class="text-slate-300"></span>
+            </div>
+            <div class="text-slate-400 truncate">
+              Autor (XNO): <span id="inspector-creator" class="text-emerald-400"></span>
+            </div>
+            <div id="inspector-metrics" class="text-slate-400"></div>
+          </div>
           <span id="player-placeholder" class="text-xs text-slate-400 font-mono">
             Selecciona una bobina sembrada en el nodo PTQVI para inspeccionar o reproducir.
           </span>
         </div>
 
         <!-- TAB 2: LIQUIDACIONES Y HANDSHAKE (CONTABILIDAD SEPARADA) -->
-        <div id="tab-content-liquidaciones" role="tabpanel" class="tab-content hidden space-y-3 font-mono text-xs">
+        <div
+          id="tab-content-liquidaciones"
+          role="tabpanel"
+          aria-labelledby="tab-btn-liquidaciones"
+          class="tab-content hidden space-y-3 font-mono text-xs">
           <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
             <!-- Recibidos (Gastos) -->
             <div class="bg-slate-950 p-2.5 rounded border border-slate-800">
@@ -114,7 +136,11 @@ class NanflixDetailsPanel extends HTMLElement {
         </div>
 
         <!-- TAB 3: VISUALIZADOR DE PEERS -->
-        <div id="tab-content-peers" role="tabpanel" class="tab-content hidden space-y-3 font-mono text-xs">
+        <div
+          id="tab-content-peers"
+          role="tabpanel"
+          aria-labelledby="tab-btn-peers"
+          class="tab-content hidden space-y-3 font-mono text-xs">
           <div class="flex items-center justify-between bg-slate-950 p-2.5 rounded border border-slate-800">
             <div>
               <span class="text-slate-200 font-bold block">Enjambre BEP-10 &amp; Gobernanza PGP (Mingueros / La Mita)</span>
@@ -179,13 +205,26 @@ class NanflixDetailsPanel extends HTMLElement {
     this._btnLiquidar = this.querySelector("#btn-ejecutar-liquidacion");
     this._handshakeLog = this.querySelector("#handshake-log");
     this._peersTableBody = this.querySelector("#peers-table-body");
+    this._playerPlaceholder = this.querySelector("#player-placeholder");
+    this._inspectorCard = this.querySelector("#torrent-inspector-card");
+    this._inspectorTitle = this.querySelector("#inspector-title");
+    this._inspectorPolicy = this.querySelector("#inspector-policy");
+    this._inspectorInfoHash = this.querySelector("#inspector-infohash");
+    this._inspectorCreator = this.querySelector("#inspector-creator");
+    this._inspectorMetrics = this.querySelector("#inspector-metrics");
   }
 
   bindEvents() {
-    this.querySelectorAll(".tab-btn").forEach((btn) => {
+    const tabButtons = Array.from(this.querySelectorAll(".tab-btn"));
+
+    tabButtons.forEach((btn, idx) => {
       btn.addEventListener("click", (e) => {
         const tabTarget = e.currentTarget.getAttribute("data-tab");
         this.cambiarTab(tabTarget);
+
+        if (window.appState) {
+          window.appState.activeDetailTab = tabTarget;
+        }
 
         this.dispatchEvent(
           new CustomEvent("tab-changed", {
@@ -195,11 +234,18 @@ class NanflixDetailsPanel extends HTMLElement {
           })
         );
 
-        if (typeof window.cambiarTabDetalle === "function") {
-          window.cambiarTabDetalle(tabTarget);
-        } else if (tabTarget === "peers") {
+        if (tabTarget === "peers") {
           this._refrescarPeersDesdeNodo();
         }
+      });
+
+      btn.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+        e.preventDefault();
+        const dir = e.key === "ArrowRight" ? 1 : -1;
+        const nextBtn = tabButtons[(idx + dir + tabButtons.length) % tabButtons.length];
+        nextBtn?.focus();
+        nextBtn?.click();
       });
     });
 
@@ -253,6 +299,46 @@ class NanflixDetailsPanel extends HTMLElement {
     });
   }
 
+  mostrarDetalleTorrent(torrentObj) {
+    this._selectedTorrent = torrentObj && torrentObj.infoHash ? torrentObj : null;
+    if (!this._inspectorCard || !this._playerPlaceholder) return;
+
+    if (!this._selectedTorrent || !this._selectedTorrent.name) {
+      this._inspectorCard.classList.add("hidden");
+      this._playerPlaceholder.classList.remove("hidden");
+      return;
+    }
+
+    const t = this._selectedTorrent;
+    const isLicensed = Boolean(t.creatorWallet);
+    const pct = Math.round((Number(t.progress) || 0) * 100);
+    const upChunks = Math.round(Number(t.uploadedChunks16KB) || 0);
+    const estXno = Number(t.estimatedEarningsXNO || 0).toFixed(10);
+
+    this._playerPlaceholder.classList.add("hidden");
+    this._inspectorCard.classList.remove("hidden");
+
+    if (this._inspectorTitle) this._inspectorTitle.textContent = String(t.name);
+    if (this._inspectorPolicy) {
+      this._inspectorPolicy.textContent = isLicensed
+        ? "LICENCIADO (60/30/10)"
+        : "OBRA LIBRE (90/10)";
+    }
+    if (this._inspectorInfoHash) this._inspectorInfoHash.textContent = String(t.infoHash);
+    if (this._inspectorCreator) {
+      this._inspectorCreator.textContent = isLicensed
+        ? String(t.creatorWallet)
+        : "Sin creador (90% para nodo sembrador)";
+    }
+    if (this._inspectorMetrics) {
+      this._inspectorMetrics.textContent = `Progreso: ${pct}% | Peers: ${Number(t.numPeers) || 0} | Servido: ${upChunks} chunks (${estXno} XNO)`;
+    }
+  }
+
+  renderizar(torrentObj) {
+    this.mostrarDetalleTorrent(torrentObj);
+  }
+
   async _refrescarPeersDesdeNodo() {
     if (typeof window.renderizarTablaPeers === "function") {
       window.renderizarTablaPeers();
@@ -271,6 +357,7 @@ class NanflixDetailsPanel extends HTMLElement {
         for (const p of t.peers) {
           aggregated.push({
             id: p.peerId || "peer",
+            torrentName: t.name || t.infoHash || "",
             piezas: Math.round((Number(p.uploadedPieces) || 0) + (Number(p.downloadedPieces) || 0)),
             wallet: p.wallet || "",
             trustState: p.trustState || "TRUST_ALLY",
@@ -401,7 +488,11 @@ class NanflixDetailsPanel extends HTMLElement {
           : peer.trustState === "TRUST_MITA"
           ? " [LA MITA]"
           : "";
-      tdId.textContent = `${shortId}${roleTag}`;
+      const swarmTag = peer.torrentName ? ` · ${String(peer.torrentName).slice(0, 18)}` : "";
+      tdId.title = [peer.pgpFingerprint ? `PGP: ${peer.pgpFingerprint}` : "", peer.torrentName || ""]
+        .filter(Boolean)
+        .join(" | ");
+      tdId.textContent = `${shortId}${roleTag}${swarmTag}`;
 
       const tdPiezas = document.createElement("td");
       tdPiezas.className = "p-2 font-mono text-amber-400 font-bold";

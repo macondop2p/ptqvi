@@ -1,15 +1,18 @@
 /* ========================================================================
    PTQVI NODE — COMPONENTE WEB DE MODALES (BILLETERA, MAGNETS, SEED & PGP)
-   ubicacion: C:\xampp\htdocs\ptqvi\ui\components\modals-container.js
+   ubicacion: ui/components/modals-container.js
    ======================================================================== */
 
 const NANO_ADDRESS_REGEX = /^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/i;
+const PGP_FINGERPRINT_REGEX = /^[a-f0-9]{40}$/i;
 
 class NanflixModals extends HTMLElement {
   constructor() {
     super();
     this._initialized = false;
     this._submitting = false;
+    this._lastFocusedEl = null;
+    this._onDocumentKeydown = null;
   }
 
   connectedCallback() {
@@ -238,45 +241,76 @@ class NanflixModals extends HTMLElement {
         aria-labelledby="modal-pgp-title"
         aria-hidden="true"
         class="fixed inset-0 bg-slate-950/90 hidden items-center justify-center p-4 z-50">
-        <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl">
-          <h2 id="modal-pgp-title" class="text-sm font-bold text-purple-300 border-b border-slate-800 pb-2 mb-3">
+        <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl space-y-3">
+          <h2 id="modal-pgp-title" class="text-sm font-bold text-purple-300 border-b border-slate-800 pb-2">
             🛡️ Gobernanza PGP // Mingueros &amp; La Mita
           </h2>
 
-          <div class="mb-3">
-            <label for="input-pgp-fingerprint" class="block text-slate-400 mb-1">Huella PGP (40 hex):</label>
-            <input
-              type="text"
-              id="input-pgp-fingerprint"
-              placeholder="43EDF890EE3FA07AA14A42033B17E4464CABCFB8"
-              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-cyan-400 font-mono"
-            />
+          <!-- Bloque A: Registrar clave pública PGP -->
+          <div class="space-y-2 border-b border-slate-800 pb-3">
+            <label for="input-pgp-armored" class="block text-slate-400">
+              Registrar Clave Pública PGP (.asc / ASCII Armor):
+            </label>
+            <textarea
+              id="input-pgp-armored"
+              rows="3"
+              placeholder="-----BEGIN PGP PUBLIC KEY BLOCK-----..."
+              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-slate-200 font-mono"></textarea>
+            <div class="flex gap-2">
+              <input
+                type="text"
+                id="input-pgp-alias"
+                placeholder="Alias opcional (ej. Cabildo_Sur)"
+                class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-slate-200"
+              />
+              <button
+                type="button"
+                id="btn-registrar-pgp"
+                class="bg-purple-950/80 hover:bg-slate-800 border border-slate-700/80 text-purple-300 font-bold px-3 py-2 rounded shrink-0 transition-colors">
+                ➕ Registrar Clave
+              </button>
+            </div>
           </div>
 
-          <div class="mb-3">
-            <label for="input-mita-chunks" class="block text-slate-400 mb-1">Cuota La Mita (bloques de 16 KB — 65536 = 1 GB):</label>
-            <input
-              type="number"
-              id="input-mita-chunks"
-              value="65536"
-              min="1"
-              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-amber-300 font-mono"
-            />
-          </div>
+          <!-- Bloque B: Asignar condena de La Mita -->
+          <div class="space-y-2">
+            <div>
+              <label for="input-pgp-fingerprint" class="block text-slate-400 mb-1">Huella PGP a Sancionar (40 hex):</label>
+              <input
+                type="text"
+                id="input-pgp-fingerprint"
+                maxlength="40"
+                placeholder="43EDF890EE3FA07AA14A42033B17E4464CABCFB8"
+                class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-cyan-400 font-mono uppercase"
+              />
+            </div>
 
-          <div class="flex gap-2 mb-2">
-            <button
-              type="button"
-              id="btn-asignar-mita"
-              class="bg-rose-950/80 hover:bg-slate-800 border border-slate-700/80 text-rose-400 font-bold px-3 py-2 rounded w-full transition-colors">
-              ⚖️ Asignar Condena Mita
-            </button>
-            <button
-              type="button"
-              id="btn-cerrar-pgp"
-              class="bg-slate-800 hover:bg-slate-700 text-slate-400 px-3 py-2 rounded w-full transition-colors">
-              Cerrar
-            </button>
+            <div>
+              <label for="input-mita-chunks" class="block text-slate-400 mb-1">Cuota La Mita (bloques de 16 KB — 65536 = 1 GB):</label>
+              <input
+                type="number"
+                id="input-mita-chunks"
+                value="65536"
+                min="1"
+                step="1"
+                class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-amber-300 font-mono"
+              />
+            </div>
+
+            <div class="flex gap-2 pt-1">
+              <button
+                type="button"
+                id="btn-asignar-mita"
+                class="bg-rose-950/80 hover:bg-slate-800 border border-slate-700/80 text-rose-400 font-bold px-3 py-2 rounded w-full transition-colors">
+                ⚖️ Asignar Condena Mita
+              </button>
+              <button
+                type="button"
+                id="btn-cerrar-pgp"
+                class="bg-slate-800 hover:bg-slate-700 text-slate-400 px-3 py-2 rounded w-full transition-colors">
+                Cerrar
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -285,6 +319,25 @@ class NanflixModals extends HTMLElement {
     this._bindModalHelpers();
     this._bindEvents();
     this._initialized = true;
+  }
+
+  disconnectedCallback() {
+    if (this._onDocumentKeydown) {
+      document.removeEventListener("keydown", this._onDocumentKeydown);
+      this._onDocumentKeydown = null;
+    }
+  }
+
+  _resetCreateModalFields() {
+    const fileInput = this.querySelector("#input-file-seed");
+    const titleInput = this.querySelector("#input-seed-title");
+    const creatorInput = this.querySelector("#input-seed-creator-wallet");
+    const magnetOut = this.querySelector("#generated-magnet");
+
+    if (fileInput) fileInput.value = "";
+    if (titleInput) titleInput.value = "";
+    if (creatorInput) creatorInput.value = "";
+    if (magnetOut) magnetOut.value = "";
   }
 
   _syncWalletModalFields() {
@@ -317,13 +370,20 @@ class NanflixModals extends HTMLElement {
     window.abrirModal = (modalId) => {
       const el = document.getElementById(modalId);
       if (!el) return;
+
+      this._lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       el.classList.remove("hidden");
       el.classList.add("flex");
       el.setAttribute("aria-hidden", "false");
 
       if (modalId === "modal-wallet") {
         this._syncWalletModalFields();
+      } else if (modalId === "modal-crear") {
+        this._resetCreateModalFields();
       }
+
+      const firstFocusable = el.querySelector("input:not([readonly]), select, textarea, button");
+      firstFocusable?.focus();
     };
 
     window.cerrarModal = (modalId) => {
@@ -332,6 +392,11 @@ class NanflixModals extends HTMLElement {
       el.classList.add("hidden");
       el.classList.remove("flex");
       el.setAttribute("aria-hidden", "true");
+
+      if (this._lastFocusedEl && typeof this._lastFocusedEl.focus === "function") {
+        this._lastFocusedEl.focus();
+        this._lastFocusedEl = null;
+      }
     };
 
     this.querySelectorAll('[role="dialog"]').forEach((backdrop) => {
@@ -342,12 +407,13 @@ class NanflixModals extends HTMLElement {
       });
     });
 
-    document.addEventListener("keydown", (e) => {
+    this._onDocumentKeydown = (e) => {
       if (e.key !== "Escape") return;
       this.querySelectorAll('[role="dialog"]:not(.hidden)').forEach((openModal) => {
         window.cerrarModal(openModal.id);
       });
-    });
+    };
+    document.addEventListener("keydown", this._onDocumentKeydown);
   }
 
   _bindEvents() {
@@ -555,15 +621,64 @@ class NanflixModals extends HTMLElement {
       window.cerrarModal("modal-crear");
     });
 
-    // 4. Gobernanza PGP (La Mita)
-    this.querySelector("#btn-asignar-mita")?.addEventListener("click", async () => {
-      const pgpFingerprint = this.querySelector("#input-pgp-fingerprint")?.value.trim() || "";
-      const requiredChunks16KB = Number(this.querySelector("#input-mita-chunks")?.value) || 65536;
+    // 4. Gobernanza PGP (Registro de Clave + Condena La Mita)
+    this.querySelector("#btn-registrar-pgp")?.addEventListener("click", async (e) => {
+      if (this._submitting) return;
+      const publicKeyArmored = this.querySelector("#input-pgp-armored")?.value.trim() || "";
+      const alias = this.querySelector("#input-pgp-alias")?.value.trim() || "";
 
-      if (!pgpFingerprint) {
-        window.registrarHandshakeLog?.("⚠️ Ingresa la huella PGP de 40 caracteres.", "error");
+      if (!publicKeyArmored.includes("BEGIN PGP PUBLIC KEY BLOCK")) {
+        window.registrarHandshakeLog?.("⚠️ Pega una clave pública PGP válida (ASCII Armor).", "error");
         return;
       }
+
+      const btn = e.currentTarget;
+      this._submitting = true;
+      btn.disabled = true;
+      btn.textContent = "⏳ Registrando...";
+
+      try {
+        const res = await window.ptqviApiRequest("/trust/register", {
+          method: "POST",
+          body: { publicKeyArmored, alias }
+        });
+        const fp = res.identity?.fingerprint || "";
+        window.registrarHandshakeLog?.(
+          `🔑 Llave PGP registrada (${res.identity?.alias || fp.slice(-8)}).`,
+          "exito"
+        );
+        this.querySelector("#input-pgp-armored").value = "";
+        this.querySelector("#input-pgp-alias").value = "";
+        await window.sincronizarConDemonioPtqvi?.();
+      } catch (err) {
+        window.registrarHandshakeLog?.(`❌ Error registrando clave PGP: ${err.message}`, "error");
+      } finally {
+        this._submitting = false;
+        btn.disabled = false;
+        btn.textContent = "➕ Registrar Clave";
+      }
+    });
+
+    this.querySelector("#btn-asignar-mita")?.addEventListener("click", async (e) => {
+      if (this._submitting) return;
+      const pgpFingerprint = (this.querySelector("#input-pgp-fingerprint")?.value || "")
+        .replace(/\s+/g, "")
+        .toUpperCase();
+      const requiredChunks16KB = Math.floor(Number(this.querySelector("#input-mita-chunks")?.value) || 0);
+
+      if (!PGP_FINGERPRINT_REGEX.test(pgpFingerprint)) {
+        window.registrarHandshakeLog?.("⚠️ Huella PGP inválida: debe tener exactamente 40 caracteres hexadecimales.", "error");
+        return;
+      }
+      if (requiredChunks16KB < 1) {
+        window.registrarHandshakeLog?.("⚠️ La cuota de La Mita debe ser al menos 1 bloque de 16 KB.", "error");
+        return;
+      }
+
+      const btn = e.currentTarget;
+      this._submitting = true;
+      btn.disabled = true;
+      btn.textContent = "⏳ Aplicando...";
 
       try {
         await window.ptqviApiRequest("/trust/mita", {
@@ -574,10 +689,15 @@ class NanflixModals extends HTMLElement {
           `⚖️ Condena de La Mita asignada (${requiredChunks16KB} chunks de 16 KB).`,
           "exito"
         );
+        this.querySelector("#input-pgp-fingerprint").value = "";
         window.cerrarModal("modal-pgp");
         await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error en gobernanza PGP: ${err.message}`, "error");
+      } finally {
+        this._submitting = false;
+        btn.disabled = false;
+        btn.textContent = "⚖️ Asignar Condena Mita";
       }
     });
 

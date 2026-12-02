@@ -1,77 +1,104 @@
 /* ========================================================================
    PTQVI NODE — BARRA SUPERIOR: LA TULPA (3 PIEDRAS + 2 LLAMAS) Y WALLET XNO
-   ubicacion: C:\xampp\htdocs\ptqvi\ui\components\header-bar.js
+   ubicacion: ui/components/header-bar.js
    ======================================================================== */
 
 class NanflixHeader extends HTMLElement {
   constructor() {
     super();
     this._initialized = false;
+    this._dom = {};
   }
 
   connectedCallback() {
-    if (this._initialized) return;
+    if (!this._initialized) {
+      this.innerHTML = `
+        <header class="bg-slate-900 border-b border-slate-800 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <!-- Izquierda: Identidad PTQVI y Acciones de Bobina -->
+          <div class="flex items-center gap-2">
+            <span class="text-lg" aria-hidden="true">🔥</span>
+            <h1 id="header-node-title" class="text-sm font-bold text-cyan-400 tracking-wider">
+              PTQVI // LA TULPA
+            </h1>
 
-    this.innerHTML = `
-      <header class="bg-slate-900 border-b border-slate-800 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-        <!-- Izquierda: Identidad PTQVI y Acciones de Bobina -->
-        <div class="flex items-center gap-2">
-          <span class="text-lg" aria-hidden="true">🔥</span>
-          <h1 class="text-sm font-bold text-cyan-400 tracking-wider">
-            PTQVI // LA TULPA
-          </h1>
+            <button
+              type="button"
+              data-open-modal="modal-magnet"
+              aria-haspopup="dialog"
+              aria-controls="modal-magnet"
+              class="bg-cyan-950/80 hover:bg-slate-800 border border-slate-700/80 text-cyan-400 font-semibold px-3 py-1.5 rounded flex items-center gap-1.5 transition-colors">
+              <span aria-hidden="true">➕</span>
+              <span>Añadir Magnet</span>
+            </button>
 
+            <button
+              type="button"
+              data-open-modal="modal-crear"
+              aria-haspopup="dialog"
+              aria-controls="modal-crear"
+              class="bg-amber-950/80 hover:bg-slate-800 border border-slate-700/80 text-amber-400 font-semibold px-3 py-1.5 rounded flex items-center gap-1.5 transition-colors">
+              <span aria-hidden="true">🚀</span>
+              <span>Sembrar Archivo</span>
+            </button>
+          </div>
+
+          <!-- Centro: Monitor de Estado de La Tulpa (3 Piedras + 2 Llamas) -->
+          <div class="flex items-center gap-2" role="status" aria-live="polite" aria-label="Estado de servicios de La Tulpa">
+            <span id="tulpa-stone-wt" class="tulpa-stone" title="Piedra 1: Motor WebTorrent en Disco" aria-label="Piedra P2P: inactiva">
+              🪨 P2P
+            </span>
+            <span id="tulpa-stone-nano" class="tulpa-stone" title="Piedra 2: Nodo RPC Nano (XNO)" aria-label="Piedra XNO: inactiva">
+              🪨 XNO
+            </span>
+            <span id="tulpa-stone-pgp" class="tulpa-stone" title="Piedra 3: Web of Trust PGP (Mingueros / Mita)" aria-label="Piedra PGP: inactiva">
+              🪨 PGP
+            </span>
+            <span id="tulpa-flame-blue" class="font-mono text-slate-400" title="Llama Azul: Tracker & Enrutamiento" aria-label="Llama Azul Ruta: apagada">
+              🔥 RUTA
+            </span>
+            <span id="tulpa-flame-yellow" class="font-mono text-slate-400" title="Llama Amarilla: Aliados y Mingueros conectados" aria-label="Llama Amarilla Red: sin aliados">
+              🔥 RED
+            </span>
+          </div>
+
+          <!-- Derecha: Billetera Nano (XNO) del Nodo -->
           <button
             type="button"
-            data-open-modal="modal-magnet"
-            class="bg-cyan-950/80 hover:bg-slate-800 border border-slate-700/80 text-cyan-400 font-semibold px-3 py-1.5 rounded flex items-center gap-1.5 transition-colors">
-            <span aria-hidden="true">➕</span>
-            <span>Añadir Magnet</span>
+            id="btn-header-wallet"
+            data-open-modal="modal-wallet"
+            aria-haspopup="dialog"
+            aria-controls="modal-wallet"
+            aria-label="Abrir configuración de billetera Nano del nodo"
+            class="bg-slate-950 border border-slate-800 hover:bg-slate-800 px-3 py-1.5 rounded-lg flex items-center gap-2 transition-colors">
+            <span id="wallet-badge" class="w-2.5 h-2.5 rounded-full bg-amber-400" aria-hidden="true"></span>
+            <span class="text-xs font-mono text-cyan-400" id="toolbar-wallet-address">nano_sin_configurar</span>
+            <span class="text-xs font-mono text-emerald-400 font-bold" id="toolbar-wallet-balance">0.0000 XNO</span>
           </button>
+        </header>`;
 
-          <button
-            type="button"
-            data-open-modal="modal-crear"
-            class="bg-amber-950/80 hover:bg-slate-800 border border-slate-700/80 text-amber-400 font-semibold px-3 py-1.5 rounded flex items-center gap-1.5 transition-colors">
-            <span aria-hidden="true">🚀</span>
-            <span>Sembrar Archivo</span>
-          </button>
-        </div>
+      this._cacheDOMReferences();
+      this._bindEvents();
+      this._initialized = true;
+    }
 
-        <!-- Centro: Monitor de Estado de La Tulpa (3 Piedras + 2 Llamas) -->
-        <div class="flex items-center gap-2" role="status" aria-label="Estado de servicios de La Tulpa">
-          <span id="tulpa-stone-wt" class="tulpa-stone" title="Piedra 1: Motor WebTorrent en Disco">
-            🪨 P2P
-          </span>
-          <span id="tulpa-stone-nano" class="tulpa-stone" title="Piedra 2: Nodo RPC Nano (XNO)">
-            🪨 XNO
-          </span>
-          <span id="tulpa-stone-pgp" class="tulpa-stone" title="Piedra 3: Web of Trust PGP (Mingueros / Mita)">
-            🪨 PGP
-          </span>
-          <span id="tulpa-flame-blue" class="font-mono text-slate-400" title="Llama Azul: Tracker & Enrutamiento">
-            🔥 RUTA
-          </span>
-          <span id="tulpa-flame-yellow" class="font-mono text-slate-400" title="Llama Amarilla: Aliados y Mingueros conectados">
-            🔥 RED
-          </span>
-        </div>
+    if (window.appState) {
+      this.actualizarEstadoTulpa(window.appState);
+    }
+  }
 
-        <!-- Derecha: Billetera Nano (XNO) del Nodo -->
-        <button
-          type="button"
-          id="btn-header-wallet"
-          data-open-modal="modal-wallet"
-          aria-label="Abrir configuración de billetera Nano del nodo"
-          class="bg-slate-950 border border-slate-800 hover:bg-slate-800 px-3 py-1.5 rounded-lg flex items-center gap-2 transition-colors">
-          <span id="wallet-badge" class="w-2.5 h-2.5 rounded-full bg-amber-400" aria-hidden="true"></span>
-          <span class="text-xs font-mono text-cyan-400" id="toolbar-wallet-address">nano_sin_configurar</span>
-          <span id="toolbar-wallet-balance" class="text-xs font-mono text-emerald-400 font-bold">0.0000 XNO</span>
-        </button>
-      </header>`;
-
-    this._bindEvents();
-    this._initialized = true;
+  _cacheDOMReferences() {
+    this._dom = {
+      nodeTitle: this.querySelector("#header-node-title"),
+      stoneWt: this.querySelector("#tulpa-stone-wt"),
+      stoneNano: this.querySelector("#tulpa-stone-nano"),
+      stonePgp: this.querySelector("#tulpa-stone-pgp"),
+      flameBlue: this.querySelector("#tulpa-flame-blue"),
+      flameYellow: this.querySelector("#tulpa-flame-yellow"),
+      walletBtn: this.querySelector("#btn-header-wallet"),
+      walletBadge: this.querySelector("#wallet-badge"),
+      walletAddress: this.querySelector("#toolbar-wallet-address"),
+      walletBalance: this.querySelector("#toolbar-wallet-balance")
+    };
   }
 
   _bindEvents() {
@@ -95,51 +122,63 @@ class NanflixHeader extends HTMLElement {
    * Invocado periódicamente desde ui/app.js -> actualizarIndicadoresTulpaDOM()
    */
   actualizarEstadoTulpa(state = {}) {
+    if (!this._initialized) return;
+
     const tulpa = state.tulpa || {};
     const apiOk = Boolean(state.apiConnected);
 
-    const toggleStone = (id, active) => {
-      const el = this.querySelector(id);
+    if (this._dom.nodeTitle && state.nodeName) {
+      this._dom.nodeTitle.textContent = `${String(state.nodeName)} // LA TULPA`;
+    }
+
+    const updateStone = (el, label, active) => {
       if (!el) return;
-      el.classList.toggle("active", Boolean(active));
+      const isOn = Boolean(active);
+      el.classList.toggle("active", isOn);
+      el.setAttribute("aria-label", `${label}: ${isOn ? "activa" : "inactiva"}`);
     };
 
-    toggleStone("#tulpa-stone-wt", tulpa.stoneWebTorrent);
-    toggleStone("#tulpa-stone-nano", tulpa.stoneNanoRpc);
-    toggleStone("#tulpa-stone-pgp", tulpa.stonePgp);
+    updateStone(this._dom.stoneWt, "Piedra P2P", tulpa.stoneWebTorrent);
+    updateStone(this._dom.stoneNano, "Piedra XNO", tulpa.stoneNanoRpc);
+    updateStone(this._dom.stonePgp, "Piedra PGP", tulpa.stonePgp);
 
-    const flameBlue = this.querySelector("#tulpa-flame-blue");
-    if (flameBlue) {
-      flameBlue.className = tulpa.flameBlueRouting
+    if (this._dom.flameBlue) {
+      const blueOn = Boolean(tulpa.flameBlueRouting);
+      this._dom.flameBlue.className = blueOn
         ? "font-mono tulpa-flame-blue font-bold"
         : "font-mono text-slate-400";
+      this._dom.flameBlue.setAttribute("aria-label", `Llama Azul Ruta: ${blueOn ? "encendida" : "apagada"}`);
     }
 
-    const flameYellow = this.querySelector("#tulpa-flame-yellow");
-    if (flameYellow) {
-      flameYellow.className = tulpa.flameYellowAllies
+    if (this._dom.flameYellow) {
+      const yellowOn = Boolean(tulpa.flameYellowAllies);
+      this._dom.flameYellow.className = yellowOn
         ? "font-mono tulpa-flame-yellow font-bold"
         : "font-mono text-slate-400";
+      this._dom.flameYellow.setAttribute("aria-label", `Llama Amarilla Red: ${yellowOn ? "aliados conectados" : "sin aliados"}`);
     }
 
-    const badge = this.querySelector("#wallet-badge");
-    if (badge) {
-      badge.className = apiOk
+    if (this._dom.walletBadge) {
+      this._dom.walletBadge.className = apiOk
         ? "w-2.5 h-2.5 rounded-full bg-emerald-400"
         : "w-2.5 h-2.5 rounded-full bg-rose-400";
     }
 
-    const walletEl = this.querySelector("#toolbar-wallet-address");
-    const w = String(state.myWallet || "");
-    if (walletEl) {
-      walletEl.textContent = w.length >= 64
+    const w = String(state.myWallet || "").trim();
+    if (this._dom.walletAddress) {
+      this._dom.walletAddress.textContent = w.length >= 64
         ? `${w.slice(0, 10)}...${w.slice(-6)}`
         : (w || "nano_sin_configurar");
     }
 
-    const balanceEl = this.querySelector("#toolbar-wallet-balance");
-    if (balanceEl && typeof state.saldoWallet === "number") {
-      balanceEl.textContent = `${state.saldoWallet.toFixed(4)} XNO`;
+    if (this._dom.walletBtn) {
+      this._dom.walletBtn.title = w
+        ? `Billetera del nodo: ${w}`
+        : "Configurar billetera Nano (XNO) del nodo";
+    }
+
+    if (this._dom.walletBalance && typeof state.saldoWallet === "number") {
+      this._dom.walletBalance.textContent = `${state.saldoWallet.toFixed(4)} XNO`;
     }
   }
 }

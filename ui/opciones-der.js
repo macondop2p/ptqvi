@@ -18,14 +18,22 @@ async function callPtqviApi(endpoint, options = {}) {
   const token =
     window.appState?.adminToken || localStorage.getItem("ptqvi_admin_token") || "";
   const headers = {
-    "Content-Type": "application/json",
     ...(token ? { "X-PTQVI-Token": token } : {}),
     ...(options.headers || {})
   };
 
+  let body = options.body;
+  if (body && typeof body === "object" && !(body instanceof FormData)) {
+    headers["Content-Type"] = headers["Content-Type"] || "application/json";
+    body = JSON.stringify(body);
+  } else if (typeof body === "string") {
+    headers["Content-Type"] = headers["Content-Type"] || "application/json";
+  }
+
   const res = await fetch(`/api${endpoint}`, {
     ...options,
-    headers
+    headers,
+    ...(body !== undefined ? { body } : {})
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
@@ -59,88 +67,117 @@ function obtenerTorrentContexto(infoHash) {
 }
 
 /**
+ * Vincula el delegado de clics sobre #torrent-context-menu una sola vez,
+ * tanto si el elemento vino pre-renderizado en index.html como si se crea dinámicamente.
+ */
+function vincularEventosContextMenu(menu) {
+  if (!menu || menu._ptqviContextBound) return;
+  menu._ptqviContextBound = true;
+
+  menu.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const btn = e.target.closest("[data-context-action], [data-ctx-action]");
+    if (!btn) return;
+    const action =
+      btn.getAttribute("data-context-action") || btn.getAttribute("data-ctx-action");
+    ejecutarAccionContextMenu(action);
+  });
+
+  menu.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const items = Array.from(
+      menu.querySelectorAll("button[data-context-action], button[data-ctx-action]")
+    );
+    if (items.length === 0) return;
+    const currentIdx = items.indexOf(document.activeElement);
+    const step = e.key === "ArrowDown" ? 1 : -1;
+    const nextIdx =
+      currentIdx === -1
+        ? 0
+        : (currentIdx + step + items.length) % items.length;
+    items[nextIdx]?.focus();
+  });
+}
+
+/**
  * Garantiza que #torrent-context-menu exista en el DOM con listeners limpios (CSP estricto).
  */
 function asegurarElementoContextMenu() {
   let menu = document.getElementById("torrent-context-menu");
-  if (menu) return menu;
 
-  menu = document.createElement("div");
-  menu.id = "torrent-context-menu";
-  menu.setAttribute("role", "menu");
-  menu.className =
-    "fixed hidden z-50 bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl py-1 w-60 text-xs text-slate-200 font-sans";
+  if (!menu) {
+    menu = document.createElement("div");
+    menu.id = "torrent-context-menu";
+    menu.setAttribute("role", "menu");
+    menu.className =
+      "fixed hidden z-50 bg-slate-900 border border-slate-700/80 rounded-lg shadow-2xl py-1 w-64 text-xs text-slate-200 font-sans";
 
-  // Estilos base explícitos para garantizar visibilidad incluso sin utilidades Tailwind
-  Object.assign(menu.style, {
-    position: "fixed",
-    zIndex: "9999",
-    display: "none",
-    minWidth: "240px",
-    backgroundColor: "#0f172a",
-    border: "1px solid rgba(51, 65, 85, 0.85)",
-    borderRadius: "8px",
-    boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.6)",
-    padding: "4px 0",
-    color: "#e2e8f0"
-  });
-
-  const items = [
-    { action: "reproducir", label: "▶️ Proyectar / Reproducir", cls: "text-cyan-400 font-semibold" },
-    { action: "guardar_archivo", label: "💾 Descargar Archivo Local", cls: "text-slate-200" },
-    { action: "compartir", label: "🧲 Copiar Magnet Link (+Wallet)", cls: "text-amber-400" },
-    { action: "copiar_infohash", label: "📋 Copiar InfoHash", cls: "text-slate-300" },
-    { divider: true },
-    { action: "pausar", label: "⏸️ Pausar Bobina", cls: "text-slate-300" },
-    { action: "reanudar", label: "⏯️ Reanudar Bobina", cls: "text-emerald-400" },
-    { divider: true },
-    { action: "ver_vale_nano", label: "🧾 Ver Liquidaciones XNO", cls: "text-emerald-400" },
-    { action: "ver_creador", label: "👤 Ver Wallet del Autor", cls: "text-purple-300" },
-    { divider: true },
-    { action: "eliminar", label: "🗑️ Eliminar del Nodo", cls: "text-rose-400 font-semibold" }
-  ];
-
-  items.forEach((item) => {
-    if (item.divider) {
-      const hr = document.createElement("div");
-      hr.className = "border-t border-slate-800 my-1";
-      hr.style.borderTop = "1px solid #1e293b";
-      hr.style.margin = "4px 0";
-      menu.appendChild(hr);
-      return;
-    }
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.setAttribute("role", "menuitem");
-    btn.setAttribute("data-context-action", item.action);
-    btn.className = `w-full text-left px-3 py-1.5 hover:bg-slate-800 transition-colors flex items-center gap-2 ${item.cls}`;
-    Object.assign(btn.style, {
-      display: "flex",
-      alignItems: "center",
-      gap: "8px",
-      width: "100%",
-      textAlign: "left",
-      padding: "6px 12px",
-      background: "transparent",
-      border: "none",
-      color: "inherit",
-      cursor: "pointer",
-      fontSize: "12px"
+    Object.assign(menu.style, {
+      position: "fixed",
+      zIndex: "9999",
+      display: "none",
+      minWidth: "248px",
+      backgroundColor: "#0f172a",
+      border: "1px solid rgba(51, 65, 85, 0.85)",
+      borderRadius: "8px",
+      boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.6)",
+      padding: "4px 0",
+      color: "#e2e8f0"
     });
-    btn.textContent = item.label;
-    menu.appendChild(btn);
-  });
 
-  menu.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const btn = e.target.closest("[data-context-action]");
-    if (!btn) return;
-    const action = btn.getAttribute("data-context-action");
-    ejecutarAccionContextMenu(action);
-  });
+    const items = [
+      { action: "reproducir", label: "▶️ Proyectar / Reproducir", cls: "text-cyan-400 font-semibold" },
+      { action: "guardar_archivo", label: "💾 Descargar Archivo Local", cls: "text-slate-200" },
+      { action: "compartir", label: "🧲 Copiar Magnet Link (+Wallet)", cls: "text-amber-400" },
+      { action: "copiar_infohash", label: "📋 Copiar InfoHash", cls: "text-slate-300" },
+      { divider: true },
+      { action: "pausar", label: "⏸️ Pausar Bobina", cls: "text-slate-300" },
+      { action: "reanudar", label: "⏯️ Reanudar Bobina", cls: "text-emerald-400" },
+      { action: "reannounce", label: "🔄 Forzar Re-Announce (Trackers)", cls: "text-slate-300" },
+      { divider: true },
+      { action: "ver_vale_nano", label: "🧾 Ver Liquidaciones XNO", cls: "text-emerald-400" },
+      { action: "ver_creador", label: "👤 Ver Wallet del Autor", cls: "text-purple-300" },
+      { divider: true },
+      { action: "eliminar", label: "🗑️ Eliminar del Nodo", cls: "text-rose-400 font-semibold" }
+    ];
 
-  document.body.appendChild(menu);
+    items.forEach((item) => {
+      if (item.divider) {
+        const hr = document.createElement("div");
+        hr.className = "border-t border-slate-800 my-1";
+        hr.style.borderTop = "1px solid #1e293b";
+        hr.style.margin = "4px 0";
+        menu.appendChild(hr);
+        return;
+      }
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      btn.setAttribute("data-context-action", item.action);
+      btn.className = `w-full text-left px-3 py-1.5 hover:bg-slate-800 transition-colors flex items-center gap-2 ${item.cls}`;
+      Object.assign(btn.style, {
+        display: "flex",
+        alignItems: "center",
+        gap: "8px",
+        width: "100%",
+        textAlign: "left",
+        padding: "6px 12px",
+        background: "transparent",
+        border: "none",
+        color: "inherit",
+        cursor: "pointer",
+        fontSize: "12px"
+      });
+      btn.textContent = item.label;
+      menu.appendChild(btn);
+    });
+
+    document.body.appendChild(menu);
+  }
+
+  vincularEventosContextMenu(menu);
   return menu;
 }
 
@@ -178,11 +215,13 @@ function mostrarContextMenu(arg1, arg2) {
 
   const menu = asegurarElementoContextMenu();
 
-  const delBtn = menu.querySelector('[data-context-action="eliminar"]');
+  const delBtn = menu.querySelector(
+    '[data-context-action="eliminar"], [data-ctx-action="eliminar"]'
+  );
   if (delBtn) delBtn.textContent = "🗑️ Eliminar del Nodo";
 
-  const menuWidth = 244;
-  const menuHeight = 330;
+  const menuWidth = 256;
+  const menuHeight = 350;
   let clientX = 140;
   let clientY = 140;
 
@@ -273,22 +312,16 @@ document.addEventListener("keydown", (e) => {
 async function copiarTextoPortapapeles(texto, mensajeExito) {
   if (!texto) return;
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(texto);
-    } else {
-      const helper = document.createElement("textarea");
-      helper.value = texto;
-      helper.setAttribute("readonly", "");
-      helper.style.position = "fixed";
-      helper.style.opacity = "0";
-      document.body.appendChild(helper);
-      helper.select();
-      document.execCommand("copy");
-      helper.remove();
+    if (!navigator.clipboard?.writeText) {
+      throw new Error("Clipboard API no disponible");
     }
+    await navigator.clipboard.writeText(texto);
     window.registrarHandshakeLog?.(mensajeExito, "exito");
   } catch {
-    window.registrarHandshakeLog?.("⚠️ No se pudo acceder al portapapeles.", "error");
+    window.registrarHandshakeLog?.(
+      "⚠️ Portapapeles bloqueado por el navegador en este contexto.",
+      "error"
+    );
   }
 }
 
@@ -324,7 +357,9 @@ async function ejecutarAccionContextMenu(accion) {
   if (accion === "eliminar" && pendingDeleteConfirmHash !== infoHash) {
     pendingDeleteConfirmHash = infoHash;
     const menu = document.getElementById("torrent-context-menu");
-    const delBtn = menu?.querySelector('[data-context-action="eliminar"]');
+    const delBtn = menu?.querySelector(
+      '[data-context-action="eliminar"], [data-ctx-action="eliminar"]'
+    );
     if (delBtn) delBtn.textContent = "⚠️ Clic de nuevo para confirmar";
     return;
   }
@@ -386,7 +421,7 @@ async function ejecutarAccionContextMenu(accion) {
       try {
         await callPtqviApi("/torrents/pause", {
           method: "POST",
-          body: JSON.stringify({ infoHash })
+          body: { infoHash }
         });
         window.registrarHandshakeLog?.(
           `⏸️ Bobina pausada en el nodo (${infoHash.slice(0, 12)}...).`,
@@ -402,7 +437,7 @@ async function ejecutarAccionContextMenu(accion) {
       try {
         await callPtqviApi("/torrents/resume", {
           method: "POST",
-          body: JSON.stringify({ infoHash })
+          body: { infoHash }
         });
         window.registrarHandshakeLog?.(
           `⏯️ Bobina reanudada en el nodo (${infoHash.slice(0, 12)}...).`,
@@ -411,6 +446,22 @@ async function ejecutarAccionContextMenu(accion) {
         await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
         window.registrarHandshakeLog?.(`❌ Error reanudando bobina: ${err.message}`, "error");
+      }
+      break;
+
+    case "reannounce":
+      try {
+        await callPtqviApi("/torrents/reannounce", {
+          method: "POST",
+          body: { infoHash }
+        });
+        window.registrarHandshakeLog?.(
+          `🔄 Re-announce enviado a trackers (${infoHash.slice(0, 12)}...).`,
+          "exito"
+        );
+        await window.sincronizarConDemonioPtqvi?.();
+      } catch (err) {
+        window.registrarHandshakeLog?.(`⚠️ Re-announce: ${err.message}`, "error");
       }
       break;
 
@@ -443,7 +494,7 @@ async function ejecutarAccionContextMenu(accion) {
       try {
         await callPtqviApi("/torrents/remove_torrent", {
           method: "POST",
-          body: JSON.stringify({ infoHash, deleteFiles: false })
+          body: { infoHash, deleteFiles: false }
         });
         window.registrarHandshakeLog?.(
           `🗑️ Bobina eliminada del nodo PTQVI (${infoHash.slice(0, 12)}...).`,

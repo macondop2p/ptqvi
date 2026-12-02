@@ -7,12 +7,15 @@ import { EventEmitter } from "node:events";
 import {
   EXTENSION_NAME,
   TRUST_STATES,
-  normalizeNanoAddress
+  normalizeNanoAddress,
+  normalizeInfoHashHex
 } from "./wire-handshake.js";
 import { isStrictNanoAddress } from "../nano/wallet.js";
 
-const MIN_CHAIN_UNIT_XNO = 0.000001; // 1 microXNO mínimo operable on-chain
+// Piso mínimo operable alineado con 100 CHK (0.00000001 XNO = 10^22 raw)
+const MIN_CHAIN_UNIT_XNO = 0.00000001;
 const MAX_SEEN_RECEIPTS = 5000;
+const NANO_TX_HASH_REGEX = /^[0-9A-F]{64}$/;
 
 function roundExactXno(val, decimals = 10) {
   const num = Number(val);
@@ -20,12 +23,33 @@ function roundExactXno(val, decimals = 10) {
 }
 
 function roundChainXno(val) {
-  return roundExactXno(val, 6);
+  return roundExactXno(val, 10);
 }
 
 function sanitizeStrictWallet(rawWallet) {
   const normalized = normalizeNanoAddress(rawWallet || "");
   return isStrictNanoAddress(normalized) ? normalized : "";
+}
+
+function resolveDefaultRatePerChunk(config = {}) {
+  const explicitXno = Number(config?.p2p?.pricePerPieceXno);
+  if (Number.isFinite(explicitXno) && explicitXno > 0) {
+    return explicitXno;
+  }
+
+  const rawPerChunk = config?.nano?.rawPerChunk16KB ?? config?.economics?.rawPerChunk16KB;
+  if (rawPerChunk !== undefined && rawPerChunk !== null) {
+    try {
+      const rawBig = BigInt(String(rawPerChunk).trim());
+      if (rawBig > 0n) {
+        // 1 XNO = 10^30 raw -> escalamos a 10^12 para precisión decimal segura
+        const picoXno = Number(rawBig / 1000000000000000000n);
+        if (picoXno > 0) return picoXno / 1e12;
+      }
+    } catch {}
+  }
+
+  return 0.0000000001;
 }
 
 /**
@@ -45,11 +69,12 @@ export function createPtqviPaymentEngine({
 } = {}) {
   const events = new EventEmitter();
   const seenReceiptHashes = new Set();
+  const inFlightReceiptHashes = new Set();
 
   // Map<infoHash, { creatorWallet?: string, pricePerChunkXno?: number, isCommunityFree?: boolean }>
   const torrentPolicies = new Map();
 
-  const defaultRatePerChunk = Number(config?.p2p?.pricePerPieceXno) || 0.0000000001;
+  const defaultRatePerChunk = resolveDefaultRatePerChunk(config);
   const theaterWallet = sanitizeStrictWallet(config?.nano?.theaterWallet || "");
 
   let settlementTimer = null;
@@ -67,14 +92,13 @@ export function createPtqviPaymentEngine({
    * Registra la política económica firmada de un torrent (creador, tarifa por 16 KB, licencia libre).
    */
   function setTorrentEconomicPolicy(infoHash, policy = {}) {
-    const hash = String(infoHash || "").trim().toLowerCase();
+    const hash = normalizeInfoHashHex(infoHash);
     if (!hash) return;
 
     const creatorWallet = sanitizeStrictWallet(policy.creatorWallet || "");
+    const parsedPrice = Number(policy.pricePerChunkXno);
     const pricePerChunkXno =
-      Number(policy.pricePerChunkXno) > 0
-        ? Number(policy.pricePerChunkXno)
-        : defaultRatePerChunk;
+      Number.isFinite(parsedPrice) && parsedPrice > 0 ? parsedPrice : defaultRatePerChunk;
 
     torrentPolicies.set(hash, {
       creatorWallet,
@@ -83,11 +107,22 @@ export function createPtqviPaymentEngine({
     });
   }
 
+  function getTorrentEconomicPolicy(infoHash) {
+    const hash = normalizeInfoHashHex(infoHash);
+    return (
+      torrentPolicies.get(hash) || {
+        creatorWallet: "",
+        pricePerChunkXno: defaultRatePerChunk,
+        isCommunityFree: true
+      }
+    );
+  }
+
   /**
    * Elimina la política económica cuando una bobina es retirada del nodo.
    */
   function clearTorrentEconomicPolicy(infoHash) {
-    const hash = String(infoHash || "").trim().toLowerCase();
+    const hash = normalizeInfoHashHex(infoHash);
     if (!hash) return false;
     return torrentPolicies.delete(hash);
   }
@@ -107,12 +142,16 @@ export function createPtqviPaymentEngine({
     const claimedAmount = roundChainXno(amountXno);
     const targetWallet = sanitizeStrictWallet(recipientWallet);
 
-    if (!cleanHash || claimedAmount < MIN_CHAIN_UNIT_XNO) return null;
-    if (seenReceiptHashes.has(cleanHash)) return null;
+    if (!NANO_TX_HASH_REGEX.test(cleanHash) || !targetWallet || claimedAmount < MIN_CHAIN_UNIT_XNO) {
+      return null;
+    }
+    if (seenReceiptHashes.has(cleanHash) || inFlightReceiptHashes.has(cleanHash)) {
+      return null;
+    }
 
     if (typeof verifyOnChainReceipt !== "function") {
       events.emit("receipt:unverified", {
-        infoHash,
+        infoHash: normalizeInfoHashHex(infoHash),
         peerId,
         txHash: cleanHash,
         claimedAmountXno: claimedAmount
@@ -120,22 +159,24 @@ export function createPtqviPaymentEngine({
       return null;
     }
 
+    inFlightReceiptHashes.add(cleanHash);
     try {
       const check = await verifyOnChainReceipt(cleanHash, targetWallet);
-      if (!check?.verified || roundChainXno(check.amountXno) < MIN_CHAIN_UNIT_XNO) {
+      const verifiedAmount = roundChainXno(check?.amountXno);
+
+      if (!check?.verified || verifiedAmount < MIN_CHAIN_UNIT_XNO) {
         events.emit("receipt:rejected", {
-          infoHash,
+          infoHash: normalizeInfoHashHex(infoHash),
           peerId,
           txHash: cleanHash,
-          reason: "ONCHAIN_MISMATCH"
+          reason: check?.reason || "ONCHAIN_MISMATCH"
         });
         return null;
       }
 
       rememberReceiptHash(cleanHash);
-      const verifiedAmount = roundChainXno(check.amountXno);
       const receiptEvent = {
-        infoHash: String(infoHash || "").toLowerCase(),
+        infoHash: normalizeInfoHashHex(infoHash),
         peerId,
         txHash: cleanHash,
         recipientWallet: targetWallet,
@@ -148,6 +189,8 @@ export function createPtqviPaymentEngine({
     } catch (err) {
       events.emit("receipt:error", { txHash: cleanHash, error: err.message });
       return null;
+    } finally {
+      inFlightReceiptHashes.delete(cleanHash);
     }
   }
 
@@ -156,14 +199,18 @@ export function createPtqviPaymentEngine({
    */
   function notifyPeerWireReceipt(wire, { infoHash, txHash, amountXno, recipientWallet }) {
     if (!wire || wire.destroyed || typeof wire.extended !== "function") return false;
+    const targetWallet = sanitizeStrictWallet(recipientWallet);
+    const cleanHash = String(txHash || "").trim().toUpperCase();
+    if (!targetWallet || !NANO_TX_HASH_REGEX.test(cleanHash)) return false;
+
     try {
       const payload = Buffer.from(
         JSON.stringify({
           type: "NANO_PAYMENT_RECEIPT",
-          infoHash,
-          txHash,
-          amountXno,
-          destinatario: recipientWallet
+          infoHash: normalizeInfoHashHex(infoHash),
+          txHash: cleanHash,
+          amountXno: roundChainXno(amountXno),
+          destinatario: targetWallet
         }),
         "utf-8"
       );
@@ -171,6 +218,22 @@ export function createPtqviPaymentEngine({
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * Purga peers desconectados cuya deuda residual sea inferior a 1 chunk completo (16 KB)
+   * para evitar fugas de memoria en swarmRegistry.
+   */
+  function pruneDisconnectedDustPeers(infoHash, peersMap) {
+    for (const [peerId, peer] of peersMap.entries()) {
+      const remaining = Number(peer.unsettledChunks16KB) || 0;
+      if (!peer.connected && remaining < 1) {
+        peersMap.delete(peerId);
+      }
+    }
+    if (peersMap.size === 0) {
+      wireManager.swarmRegistry.delete(infoHash);
     }
   }
 
@@ -187,14 +250,10 @@ export function createPtqviPaymentEngine({
     const completedTxs = [];
 
     try {
-      for (const [infoHash, peersMap] of wireManager.swarmRegistry.entries()) {
-        const policy = torrentPolicies.get(infoHash) || {
-          creatorWallet: "",
-          pricePerChunkXno: defaultRatePerChunk,
-          isCommunityFree: true
-        };
+      for (const [infoHash, peersMap] of Array.from(wireManager.swarmRegistry.entries())) {
+        const policy = getTorrentEconomicPolicy(infoHash);
 
-        // Instantánea de peers elegibles: wallet válida, bloques > 0 y NO en Mita
+        // Instantánea de peers elegibles: wallet válida, bloques >= 1 y NO en Mita
         const eligibleSnapshots = [];
         let totalUnsettledChunks = 0;
 
@@ -213,11 +272,17 @@ export function createPtqviPaymentEngine({
           }
         }
 
-        if (totalUnsettledChunks <= 0) continue;
+        if (totalUnsettledChunks <= 0) {
+          pruneDisconnectedDustPeers(infoHash, peersMap);
+          continue;
+        }
 
         const grossXno = roundExactXno(totalUnsettledChunks * policy.pricePerChunkXno, 10);
         const amountToSettle = roundChainXno(grossXno);
-        if (amountToSettle < MIN_CHAIN_UNIT_XNO) continue;
+        if (amountToSettle < MIN_CHAIN_UNIT_XNO) {
+          pruneDisconnectedDustPeers(infoHash, peersMap);
+          continue;
+        }
 
         // Reparto según licencia (60/30/10 con creador vs 90/10 libre comunitario)
         const hasCreator = !policy.isCommunityFree && Boolean(policy.creatorWallet);
@@ -225,31 +290,44 @@ export function createPtqviPaymentEngine({
           ? { creator: 0.6, seeders: 0.3, theater: 0.1 }
           : { creator: 0.0, seeders: 0.9, theater: 0.1 };
 
-        const recipients = [];
+        const rawRecipients = [];
         let creatorShare = roundChainXno(amountToSettle * split.creator);
-        const seedersPool = roundChainXno(amountToSettle * split.seeders);
+        let seedersPool = roundChainXno(amountToSettle * split.seeders);
         let theaterShare = roundChainXno(amountToSettle * split.theater);
+
+        // Si no hay theaterWallet configurada, reasignar ese 10% al pool de seeders
+        if (!theaterWallet && theaterShare > 0) {
+          seedersPool = roundChainXno(seedersPool + theaterShare);
+          theaterShare = 0;
+        }
 
         // Reparto proporcional a los bloques de 16 KB servidos por cada seeder (Mingueros/Aliados)
         if (seedersPool >= MIN_CHAIN_UNIT_XNO && eligibleSnapshots.length > 0) {
           let distributedSeeders = 0;
+          const seederEntries = [];
+
           for (const item of eligibleSnapshots) {
             const weight = item.chunksSnapshot / totalUnsettledChunks;
             const peerShare = roundChainXno(seedersPool * weight);
             if (peerShare >= MIN_CHAIN_UNIT_XNO) {
-              recipients.push({
+              const entry = {
                 role: item.trustState === TRUST_STATES.MINGUERO ? "MINGUERO" : "SEEDER",
                 peerId: item.peerId,
                 address: item.wallet,
                 amountXno: peerShare
-              });
+              };
+              seederEntries.push(entry);
+              rawRecipients.push(entry);
               distributedSeeders = roundChainXno(distributedSeeders + peerShare);
             }
           }
+
           const dust = roundChainXno(seedersPool - distributedSeeders);
           if (dust > 0) {
             if (hasCreator) {
               creatorShare = roundChainXno(creatorShare + dust);
+            } else if (seederEntries.length > 0) {
+              seederEntries[0].amountXno = roundChainXno(seederEntries[0].amountXno + dust);
             } else if (theaterWallet) {
               theaterShare = roundChainXno(theaterShare + dust);
             }
@@ -257,7 +335,7 @@ export function createPtqviPaymentEngine({
         }
 
         if (hasCreator && creatorShare >= MIN_CHAIN_UNIT_XNO) {
-          recipients.unshift({
+          rawRecipients.unshift({
             role: "CREATOR",
             address: policy.creatorWallet,
             amountXno: creatorShare
@@ -265,14 +343,30 @@ export function createPtqviPaymentEngine({
         }
 
         if (theaterWallet && theaterShare >= MIN_CHAIN_UNIT_XNO) {
-          recipients.push({
+          rawRecipients.push({
             role: "THEATER",
             address: theaterWallet,
             amountXno: theaterShare
           });
         }
 
-        if (recipients.length === 0) continue;
+        if (rawRecipients.length === 0) {
+          pruneDisconnectedDustPeers(infoHash, peersMap);
+          continue;
+        }
+
+        // Consolidar destinatarios duplicados (ej. creador que también siembra) en una sola tx on-chain
+        const consolidatedMap = new Map();
+        for (const r of rawRecipients) {
+          const prev = consolidatedMap.get(r.address);
+          if (!prev) {
+            consolidatedMap.set(r.address, { ...r });
+          } else {
+            prev.amountXno = roundChainXno(prev.amountXno + r.amountXno);
+            if (!prev.peerId && r.peerId) prev.peerId = r.peerId;
+          }
+        }
+        const recipients = Array.from(consolidatedMap.values());
 
         const batchResult = await executeOnChainBatch(recipients);
         if (!Array.isArray(batchResult) || batchResult.length === 0) continue;
@@ -281,12 +375,18 @@ export function createPtqviPaymentEngine({
         const settledPeerIds = new Set(
           batchResult.map((tx) => tx.peerId).filter(Boolean)
         );
-        const settledAnySeeder = settledPeerIds.size > 0;
+        const settledAddresses = new Set(
+          batchResult.map((tx) => sanitizeStrictWallet(tx.address)).filter(Boolean)
+        );
         const settledAllExpected = batchResult.length >= recipients.length;
 
-        if (settledAllExpected || settledAnySeeder) {
+        if (settledAllExpected || settledPeerIds.size > 0 || settledAddresses.size > 0) {
           for (const item of eligibleSnapshots) {
-            if (settledAllExpected || settledPeerIds.has(item.peerId)) {
+            if (
+              settledAllExpected ||
+              settledPeerIds.has(item.peerId) ||
+              settledAddresses.has(item.wallet)
+            ) {
               item.peer.unsettledChunks16KB = Math.max(
                 0,
                 (Number(item.peer.unsettledChunks16KB) || 0) - item.chunksSnapshot
@@ -294,6 +394,8 @@ export function createPtqviPaymentEngine({
             }
           }
         }
+
+        pruneDisconnectedDustPeers(infoHash, peersMap);
 
         for (const tx of batchResult) {
           completedTxs.push({ infoHash, ...tx });
@@ -336,6 +438,7 @@ export function createPtqviPaymentEngine({
   return {
     events,
     setTorrentEconomicPolicy,
+    getTorrentEconomicPolicy,
     clearTorrentEconomicPolicy,
     handleIncomingPaymentReceipt,
     notifyPeerWireReceipt,

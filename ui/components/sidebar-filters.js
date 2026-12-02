@@ -1,7 +1,20 @@
 /* ========================================================================
    PTQVI NODE — BARRA LATERAL DE FILTROS NODALES, WALLET Y GOBERNANZA PGP
-   ubicacion: C:\xampp\htdocs\ptqvi\ui\components\sidebar-filters.js
+   ubicacion: ui/components/sidebar-filters.js
    ======================================================================== */
+
+const ACTIVE_FILTER_CLASSES = [
+  "bg-cyan-950/80",
+  "border-slate-700/80",
+  "text-cyan-400",
+  "font-semibold"
+];
+
+const INACTIVE_FILTER_CLASSES = [
+  "border-transparent",
+  "text-slate-400",
+  "hover:bg-slate-800"
+];
 
 class NanflixSidebar extends HTMLElement {
   constructor() {
@@ -14,7 +27,7 @@ class NanflixSidebar extends HTMLElement {
   connectedCallback() {
     if (!this._initialized) {
       this.innerHTML = `
-        <aside class="w-48 bg-slate-900 border-r border-slate-800 p-2 flex flex-col justify-between text-xs h-full shrink-0" aria-label="Filtros y controles del nodo">
+        <aside class="w-full sm:w-48 bg-slate-900 border-b sm:border-b-0 sm:border-r border-slate-800 p-2 flex flex-col justify-between text-xs sm:h-full shrink-0" aria-label="Filtros y controles del nodo">
           <div class="space-y-4">
             <!-- Bloque 1: Estatus de Bobinas en el Nodo -->
             <div>
@@ -79,6 +92,8 @@ class NanflixSidebar extends HTMLElement {
                   <button
                     type="button"
                     data-open-modal="modal-wallet"
+                    aria-haspopup="dialog"
+                    aria-controls="modal-wallet"
                     class="w-full flex justify-between items-center px-2 py-1.5 rounded text-slate-300 hover:bg-slate-800 transition-colors">
                     <span>🔑 Configurar Wallet</span>
                   </button>
@@ -87,6 +102,8 @@ class NanflixSidebar extends HTMLElement {
                   <button
                     type="button"
                     data-open-modal="modal-pgp"
+                    aria-haspopup="dialog"
+                    aria-controls="modal-pgp"
                     class="w-full flex justify-between items-center px-2 py-1.5 rounded text-purple-300 hover:bg-slate-800 transition-colors">
                     <span>🛡️ Mingueros &amp; Mita</span>
                   </button>
@@ -96,7 +113,7 @@ class NanflixSidebar extends HTMLElement {
           </div>
 
           <!-- Resumen inferior de reparto económico -->
-          <div class="border-t border-slate-800 pt-2 px-2 text-slate-400 space-y-1">
+          <div class="border-t border-slate-800 pt-2 mt-3 sm:mt-0 px-2 text-slate-400 space-y-1">
             <div class="font-bold uppercase text-slate-300">Reparto Wire 16KB</div>
             <div>🎬 Autor: <span class="text-cyan-400 font-mono">60%</span></div>
             <div>📡 Cabina: <span class="text-amber-400 font-mono">30% / 90%</span></div>
@@ -109,6 +126,7 @@ class NanflixSidebar extends HTMLElement {
     }
 
     document.addEventListener("ptqvi:torrents-updated", this._onTorrentsUpdated);
+    this._syncFilterButtonsUI(window.appState?.currentFilter || this._activeFilter);
     this.actualizarContadores();
   }
 
@@ -117,7 +135,6 @@ class NanflixSidebar extends HTMLElement {
   }
 
   _bindEvents() {
-    // Selección de filtros nodales
     this.querySelectorAll("[data-filter]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         const filter = e.currentTarget.getAttribute("data-filter") || "todos";
@@ -125,7 +142,6 @@ class NanflixSidebar extends HTMLElement {
       });
     });
 
-    // Apertura de modales (Wallet / PGP)
     this.querySelectorAll("[data-open-modal]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         const modalId = e.currentTarget.getAttribute("data-open-modal");
@@ -144,36 +160,28 @@ class NanflixSidebar extends HTMLElement {
     });
   }
 
-  seleccionarFiltro(filter) {
+  _syncFilterButtonsUI(filter) {
     this._activeFilter = filter;
-    if (window.appState) {
-      window.appState.currentFilter = filter;
-    }
-
-    const activeClasses = [
-      "bg-cyan-950/80",
-      "border-slate-700/80",
-      "text-cyan-400",
-      "font-semibold"
-    ];
-    const inactiveClasses = [
-      "border-transparent",
-      "text-slate-400",
-      "hover:bg-slate-800"
-    ];
-
     this.querySelectorAll("[data-filter]").forEach((btn) => {
       const isMatch = btn.getAttribute("data-filter") === filter;
       btn.setAttribute("aria-pressed", String(isMatch));
 
       if (isMatch) {
-        btn.classList.remove(...inactiveClasses);
-        btn.classList.add(...activeClasses);
+        btn.classList.remove(...INACTIVE_FILTER_CLASSES);
+        btn.classList.add(...ACTIVE_FILTER_CLASSES);
       } else {
-        btn.classList.remove(...activeClasses);
-        btn.classList.add(...inactiveClasses);
+        btn.classList.remove(...ACTIVE_FILTER_CLASSES);
+        btn.classList.add(...INACTIVE_FILTER_CLASSES);
       }
     });
+  }
+
+  seleccionarFiltro(filter) {
+    this._syncFilterButtonsUI(filter);
+
+    if (window.appState) {
+      window.appState.currentFilter = filter;
+    }
 
     if (typeof window.filtrarTorrents === "function") {
       window.filtrarTorrents(filter);
@@ -189,9 +197,7 @@ class NanflixSidebar extends HTMLElement {
 
     const total = torrents.length;
     const descargando = torrents.filter((t) => Number(t.progress) < 1).length;
-    const sembrando = torrents.filter(
-      (t) => Number(t.progress) >= 1 || Number(t.uploadedBytes || t.uploaded || 0) > 0
-    ).length;
+    const sembrando = torrents.filter((t) => Number(t.progress) >= 1).length;
     const manifiestos = torrents.filter(
       (t) => String(t.role || "").toUpperCase() === "CATALOG_MANIFEST"
     ).length;

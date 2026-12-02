@@ -16,10 +16,13 @@ import {
 
 const ZERO_FRONTIER = "0000000000000000000000000000000000000000000000000000000000000000";
 const DEFAULT_REPRESENTATIVE = "nano_1natrium1o3z5519ifou7xii8crpxpk8y65qmkih8e8bpsjri651oza8imdd";
+const WORK_THRESHOLD_SEND = "fffffff800000000";
+const WORK_THRESHOLD_RECEIVE = "fffffe0000000000";
 const HEX_64_REGEX = /^[0-9A-F]{64}$/;
+const WORK_16_REGEX = /^[0-9A-Fa-f]{16}$/;
 const MAX_TRACKED_RECEIVES = 5000;
 const LOGICAL_RPC_ERROR_REGEX =
-  /account not found|bad account|invalid block|insufficient balance|unreceivable|old block|fork/i;
+  /account not found|bad account|invalid block|insufficient balance|unreceivable|old block|fork|block not found/i;
 
 const PUBLIC_RPC_FALLBACKS = Object.freeze([
   "https://rainstorm.city/api",
@@ -33,17 +36,29 @@ function isLocalEndpoint(url) {
 }
 
 /**
- * Convierte un monto decimal XNO (string o number) a BigInt RAW exacto (1 XNO = 10^30 RAW).
+ * Convierte un monto decimal XNO (string o number) a BigInt RAW exacto (1 XNO = 10^30 RAW)
+ * sin pérdida de precisión IEEE-754 incluso en notación científica.
  */
 export function xnoToRawBigInt(montoXNO) {
   if (montoXNO === null || montoXNO === undefined) return 0n;
-  let str = String(montoXNO).trim();
+  const str = String(montoXNO).trim();
   if (!str) return 0n;
 
-  if (/e/i.test(str)) {
-    const num = Number(str);
-    if (!Number.isFinite(num) || num <= 0) return 0n;
-    str = num.toFixed(30);
+  const sciMatch = str.match(/^(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/);
+  if (sciMatch) {
+    const intDigits = sciMatch[1];
+    const fracDigits = sciMatch[2] || "";
+    const exp = Number.parseInt(sciMatch[3], 10);
+    if (!Number.isSafeInteger(exp)) return 0n;
+
+    const allDigits = intDigits + fracDigits;
+    const shift = exp - fracDigits.length + 30;
+    if (shift >= 0) {
+      return BigInt(allDigits + "0".repeat(shift));
+    }
+    const cutIndex = allDigits.length + shift;
+    if (cutIndex <= 0) return 0n;
+    return BigInt(allDigits.slice(0, cutIndex));
   }
 
   if (!/^\d+(\.\d+)?$/.test(str)) return 0n;
@@ -72,13 +87,14 @@ export function saveEncryptedKeystore(keystorePath, seedHex, passphrase) {
   if (!HEX_64_REGEX.test(cleanSeed)) {
     throw new Error("La semilla Nano para el keystore del nodo debe tener 64 caracteres hexadecimales.");
   }
-  if (!passphrase || String(passphrase).length < 8) {
-    throw new Error("La contraseña del keystore debe tener al menos 8 caracteres.");
+  const cleanPass = String(passphrase || "");
+  if (cleanPass.trim().length < 8) {
+    throw new Error("La contraseña del keystore debe tener al menos 8 caracteres visibles.");
   }
 
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
-  const key = crypto.pbkdf2Sync(String(passphrase), salt, 100000, 32, "sha256");
+  const key = crypto.pbkdf2Sync(cleanPass, salt, 100000, 32, "sha256");
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
 
   const encrypted = Buffer.concat([cipher.update(cleanSeed, "utf-8"), cipher.final()]);
@@ -101,8 +117,26 @@ export function saveEncryptedKeystore(keystorePath, seedHex, passphrase) {
     2
   );
 
-  fs.writeFileSync(tmpPath, serialized, { encoding: "utf-8", mode: 0o600 });
-  fs.renameSync(tmpPath, keystorePath);
+  try {
+    fs.writeFileSync(tmpPath, serialized, { encoding: "utf-8", mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, keystorePath);
+    } catch (renameErr) {
+      if (process.platform === "win32" && (renameErr.code === "EPERM" || renameErr.code === "EBUSY")) {
+        fs.copyFileSync(tmpPath, keystorePath);
+      } else {
+        throw renameErr;
+      }
+    }
+  } finally {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignorar si ya fue renombrado
+      }
+    }
+  }
 }
 
 /**
@@ -120,6 +154,10 @@ export function loadNodeSeed({ keystorePath, passphrase = "" } = {}) {
 
   const rawJson = fs.readFileSync(keystorePath, "utf-8").replace(/^\uFEFF/, "");
   const payload = JSON.parse(rawJson);
+  if (!payload?.salt || !payload?.iv || !payload?.authTag || !payload?.ciphertext) {
+    throw new Error("Estructura de nano-keystore.json inválida o incompleta.");
+  }
+
   const salt = Buffer.from(payload.salt, "hex");
   const iv = Buffer.from(payload.iv, "hex");
   const authTag = Buffer.from(payload.authTag, "hex");
@@ -161,6 +199,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   const localTimeoutMs = Number(config?.nano?.localRpcTimeoutMs) || 2000;
 
   let txQueue = Promise.resolve();
+  let sweepInFlight = false;
   const processedReceiveHashes = new Set();
   let pocketPollTimer = null;
 
@@ -240,7 +279,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       } catch (err) {
         lastError = err;
         const elapsed = Date.now() - t0;
-        if (!isLocal) {
+        if (!isLocal && !err?.isLogicalRpcError) {
           console.warn(
             `[PTQVI NANO-RPC] ${action} falló en ${endpoint} (${elapsed} ms): ${err.message}`
           );
@@ -279,6 +318,11 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         representative: true
       });
 
+      const frontier = String(accountInfo?.frontier || "").trim().toUpperCase();
+      if (!HEX_64_REGEX.test(frontier) || frontier === ZERO_FRONTIER) {
+        throw new Error("La cuenta del nodo aún no está abierta en la red (frontier inexistente).");
+      }
+
       const currentBalanceRaw = BigInt(accountInfo.balance || "0");
       if (currentBalanceRaw < rawAmount) {
         throw new Error(
@@ -287,15 +331,21 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       }
 
       const newBalanceRaw = (currentBalanceRaw - rawAmount).toString();
-      const workResp = await callRpc("work_generate", { hash: accountInfo.frontier });
-      if (!workResp?.work) throw new Error("No se pudo generar PoW para bloque send.");
+      const workResp = await callRpc("work_generate", {
+        hash: frontier,
+        difficulty: WORK_THRESHOLD_SEND
+      });
+      const workHex = String(workResp?.work || "").trim();
+      if (!WORK_16_REGEX.test(workHex)) {
+        throw new Error("No se pudo generar PoW válido para bloque send.");
+      }
 
       const { hash, block } = nanocurrency.createBlock(secretKey, {
         balance: newBalanceRaw,
         link: recipient,
-        previous: accountInfo.frontier,
+        previous: frontier,
         representative: accountInfo.representative || DEFAULT_REPRESENTATIVE,
-        work: workResp.work
+        work: workHex
       });
 
       const processResp = await callRpc("process", {
@@ -304,13 +354,14 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         block
       });
 
-      const txHash = processResp?.hash || hash;
+      const txHash = String(processResp?.hash || hash).toUpperCase();
       events.emit("tx:sent", { txHash, fromAddress, toAddress: recipient, amountXno });
       return { txHash, address: recipient, amountXno };
     };
 
-    txQueue = txQueue.then(task, task);
-    return txQueue;
+    const queued = txQueue.then(task, task);
+    txQueue = queued.catch(() => {});
+    return queued;
   }
 
   /**
@@ -343,8 +394,6 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
     if (!HEX_64_REGEX.test(cleanHash)) {
       return { verified: false, amountXno: 0, reason: "Formato txHash inválido (64 hex)." };
     }
-
-    console.log(`[PTQVI NANO-RPC] Verificando recibo on-chain TX ${cleanHash.slice(0, 14)}...`);
 
     try {
       const info = await callRpc("block_info", { json_block: "true", hash: cleanHash });
@@ -419,7 +468,6 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         reason: "OK"
       };
     } catch (err) {
-      console.error(`[PTQVI NANO-RPC] ✖ Error verificando TX ${cleanHash.slice(0, 14)}...: ${err.message}`);
       return {
         verified: false,
         amountXno: 0,
@@ -433,16 +481,20 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
    */
   function pocketPendingBlock(sendHash, amountRaw) {
     const cleanHash = String(sendHash || "").trim().toUpperCase();
-    if (!HEX_64_REGEX.test(cleanHash) || processedReceiveHashes.has(cleanHash)) {
-      return txQueue;
+    let amountBig = 0n;
+    try {
+      amountBig = BigInt(String(amountRaw || "0"));
+    } catch {
+      amountBig = 0n;
+    }
+
+    if (!HEX_64_REGEX.test(cleanHash) || amountBig <= 0n || processedReceiveHashes.has(cleanHash)) {
+      return Promise.resolve(null);
     }
     rememberReceiveHash(cleanHash);
 
     const task = async () => {
       try {
-        const amountBig = BigInt(String(amountRaw || "0"));
-        if (amountBig <= 0n) return null;
-
         const seed = loadNodeSeed({ keystorePath, passphrase });
         const { secretKey, publicKey, address } = deriveNanoAccount(seed, accountIndex);
 
@@ -450,6 +502,9 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         let isOpenBlock = false;
         try {
           accountInfo = await callRpc("account_info", { account: address, representative: true });
+          if (!accountInfo?.frontier || accountInfo.frontier === ZERO_FRONTIER) {
+            isOpenBlock = true;
+          }
         } catch (accErr) {
           if (/account not found/i.test(accErr?.message || "")) {
             isOpenBlock = true;
@@ -458,7 +513,9 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
           }
         }
 
-        const previous = isOpenBlock ? ZERO_FRONTIER : accountInfo.frontier;
+        const previous = isOpenBlock
+          ? ZERO_FRONTIER
+          : String(accountInfo.frontier).trim().toUpperCase();
         const currentBalance = isOpenBlock ? 0n : BigInt(accountInfo.balance || "0");
         const newBalance = (currentBalance + amountBig).toString();
         const representative =
@@ -467,15 +524,21 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
             : DEFAULT_REPRESENTATIVE;
 
         const powTarget = isOpenBlock ? publicKey : previous;
-        const workResp = await callRpc("work_generate", { hash: powTarget });
-        if (!workResp?.work) throw new Error("No se pudo generar PoW para bloque receive.");
+        const workResp = await callRpc("work_generate", {
+          hash: powTarget,
+          difficulty: WORK_THRESHOLD_RECEIVE
+        });
+        const workHex = String(workResp?.work || "").trim();
+        if (!WORK_16_REGEX.test(workHex)) {
+          throw new Error("No se pudo generar PoW válido para bloque receive.");
+        }
 
         const { hash, block } = nanocurrency.createBlock(secretKey, {
           balance: newBalance,
           link: cleanHash,
           previous,
           representative,
-          work: workResp.work
+          work: workHex
         });
 
         const processResp = await callRpc("process", {
@@ -484,7 +547,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
           block
         });
 
-        const receiveHash = processResp?.hash || hash;
+        const receiveHash = String(processResp?.hash || hash).toUpperCase();
         const amountXno = rawToXnoNumber(amountBig, 10);
         events.emit("tx:received", { receiveHash, sendHash: cleanHash, address, amountXno });
         return receiveHash;
@@ -495,25 +558,37 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       }
     };
 
-    txQueue = txQueue.then(task, task);
-    return txQueue;
+    const queued = txQueue.then(task, task);
+    txQueue = queued.catch(() => {});
+    return queued;
   }
 
   /**
-   * Consulta 'receivable' y embolsa todos los depósitos pendientes del nodo.
+   * Consulta 'receivable' (con fallback 'accounts_pending') y embolsa depósitos pendientes del nodo.
    */
   async function sweepReceivableBlocks() {
+    if (sweepInFlight) return 0;
     const address = getActiveWalletAddress();
     if (!address) return 0;
 
+    sweepInFlight = true;
     try {
-      const resp = await callRpc("receivable", {
-        account: address,
-        count: "50",
-        source: true
-      });
+      let resp = null;
+      try {
+        resp = await callRpc("receivable", {
+          account: address,
+          count: "50",
+          source: true
+        });
+      } catch {
+        resp = await callRpc("accounts_pending", {
+          accounts: [address],
+          count: "50",
+          source: true
+        });
+      }
 
-      const blocks = resp?.blocks;
+      const blocks = resp?.blocks?.[address] || resp?.blocks;
       if (!blocks || typeof blocks !== "object" || Array.isArray(blocks)) return 0;
 
       const entries = Object.entries(blocks);
@@ -526,6 +601,8 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       return pocketed;
     } catch {
       return 0;
+    } finally {
+      sweepInFlight = false;
     }
   }
 

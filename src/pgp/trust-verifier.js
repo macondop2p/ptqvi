@@ -5,6 +5,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as openpgp from "openpgp";
 import {
@@ -14,62 +15,120 @@ import {
 } from "../p2p/wire-handshake.js";
 
 const DEFAULT_ADMIN_FINGERPRINT = "43EDF890EE3FA07AA14A42033B17E4464CABCFB8";
+const DEFAULT_ADMIN_PUBLIC_KEY_ARMORED = `-----BEGIN PGP PUBLIC KEY BLOCK-----
+Comment: ID de usuario:\tmacondo-claves
+Comment: Huella digital:\t43EDF890EE3FA07AA14A42033B17E4464CABCFB8
+
+mDMEauZtwBYJKwYBBAHaRw8BAQdAnsMHJ0hTzrUMtPutCD35Ot6lUDKasDBdWrdT
+aA3aWoS0Dm1hY29uZG8tY2xhdmVziJkEExYKAEEWIQRD7fiQ7j+geqFKQgM7F+RG
+TKvPuAUCauZtwAIbAwUJBaSc0AULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAK
+CRA7F+RGTKvPuJJ7AQCqntCY1xTy+wCGm2SxOgUTVPnLzhersQn0wb0Hy55ErQEA
+3LDe8eiP5hn9wtjQzM8hlDw4ss8gQSrOuROyq7SlfgC4OARq5m3AEgorBgEEAZdV
+AQUBAQdA9nQahzsohSltAyEvXOvLY9pJmXufuRMujBV/hdNk6HkDAQgHiH4EGBYK
+ACYWIQRD7fiQ7j+geqFKQgM7F+RGTKvPuAUCauZtwAIbDAUJBaSc0AAKCRA7F+RG
+TKvPuGnMAQDvyqNkcOcrwtVitprBYO/Vtwr8FHfD8pP3bemqSuVnnQEA16DTsVPV
+4SHkXd+CgXbd5OlfKPuBrGk7CMhHnmbXTAo=
+=C/yR
+-----END PGP PUBLIC KEY BLOCK-----`;
+
 const CHUNKS_PER_GB = (1024 * 1024 * 1024) / WIRE_CHUNK_BYTES; // 65,536 bloques de 16 KB = 1 GB
+const MAX_COMPLETED_MITA_HISTORY = 1000;
+const INFOHASH_40_REGEX = /^[a-f0-9]{40}$/i;
+
+function normalizeHashesList(list) {
+  if (!Array.isArray(list)) return [];
+  return Array.from(
+    new Set(
+      list
+        .map((h) => String(h || "").trim().toLowerCase())
+        .filter((h) => INFOHASH_40_REGEX.test(h))
+    )
+  );
+}
 
 /**
  * Crea el motor de confianza PGP (Web of Trust + Mingueros + La Mita) para PTQVI.
- *
- * @param {Object} options
- * @param {string} [options.dataDir="./data"] - Directorio persistente del nodo
- * @param {string} [options.adminFingerprint] - Huella PGP maestra autorizada
- * @param {string} [options.adminPublicKeyArmored] - Bloque ASCII Armor opcional del admin
- * @param {number} [options.mingueroQuorum=2] - Firmas mínimas de Mingueros para avalar un nuevo miembro
  */
 export function createPtqviTrustVerifier({
   dataDir = "./data",
   adminFingerprint = DEFAULT_ADMIN_FINGERPRINT,
-  adminPublicKeyArmored = "",
+  adminPublicKeyArmored = DEFAULT_ADMIN_PUBLIC_KEY_ARMORED,
   mingueroQuorum = 2
 } = {}) {
   const events = new EventEmitter();
   const trustDbPath = path.resolve(dataDir, "pgp-trust.json");
   const pinnedAdminFp = normalizePgpFingerprint(adminFingerprint) || DEFAULT_ADMIN_FINGERPRINT;
+  const quorumRequired = Math.max(1, Number(mingueroQuorum) || 2);
 
-  // Estructura persistente en disco
+  let dirty = false;
   let store = {
     updatedAt: new Date().toISOString(),
     adminFingerprint: pinnedAdminFp,
-    // Map<fingerprint, IdentityTrustRecord>
     identities: {},
-    // Map<guildId, MingaGuildRecord>
     guilds: {},
-    // Historial auditable de redenciones de Mita completadas
     completedMitas: []
   };
 
   function loadStore() {
     try {
       if (fs.existsSync(trustDbPath)) {
-        const raw = JSON.parse(fs.readFileSync(trustDbPath, "utf-8"));
-        if (raw && typeof raw === "object") {
+        const rawText = fs.readFileSync(trustDbPath, "utf-8").replace(/^\uFEFF/, "");
+        const raw = JSON.parse(rawText);
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
           store = {
             ...store,
             ...raw,
-            identities: raw.identities || {},
-            guilds: raw.guilds || {},
+            adminFingerprint: pinnedAdminFp,
+            identities:
+              raw.identities && typeof raw.identities === "object" && !Array.isArray(raw.identities)
+                ? raw.identities
+                : {},
+            guilds:
+              raw.guilds && typeof raw.guilds === "object" && !Array.isArray(raw.guilds)
+                ? raw.guilds
+                : {},
             completedMitas: Array.isArray(raw.completedMitas) ? raw.completedMitas : []
           };
         }
       }
     } catch (err) {
-      console.warn(`[PTQVI PGP] No se pudo leer ${trustDbPath}, iniciando registro limpio:`, err.message);
+      console.warn(
+        `[PTQVI PGP] No se pudo leer ${trustDbPath}, iniciando registro limpio:`,
+        err.message
+      );
+      try {
+        fs.copyFileSync(trustDbPath, `${trustDbPath}.corrupt.${Date.now()}`);
+      } catch {}
     }
   }
 
   function saveStore() {
     store.updatedAt = new Date().toISOString();
     fs.mkdirSync(path.dirname(trustDbPath), { recursive: true });
-    fs.writeFileSync(trustDbPath, JSON.stringify(store, null, 2), "utf-8");
+    const tmpPath = `${trustDbPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    const serialized = JSON.stringify(store, null, 2);
+
+    try {
+      fs.writeFileSync(tmpPath, serialized, "utf-8");
+      try {
+        fs.renameSync(tmpPath, trustDbPath);
+      } catch (renameErr) {
+        if (process.platform === "win32" && (renameErr.code === "EPERM" || renameErr.code === "EBUSY")) {
+          fs.copyFileSync(tmpPath, trustDbPath);
+        } else {
+          throw renameErr;
+        }
+      }
+      dirty = false;
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // Ignorar si ya fue renombrado
+        }
+      }
+    }
   }
 
   loadStore();
@@ -78,7 +137,7 @@ export function createPtqviTrustVerifier({
      1. GESTIÓN DE LLAVES PÚBLICAS Y CONSULTA DE ESTADO
      ---------------------------------------------------------------------- */
 
-  async function registerPublicKey(armoredKey, { alias = "", initialRole = TRUST_STATES.ALLY } = {}) {
+  async function registerPublicKey(armoredKey, { alias = "" } = {}) {
     const cleanArmored = String(armoredKey || "").trim();
     if (!cleanArmored.includes("BEGIN PGP PUBLIC KEY BLOCK")) {
       throw new Error("El bloque proporcionado no es una clave pública PGP válida (ASCII Armor).");
@@ -86,17 +145,29 @@ export function createPtqviTrustVerifier({
 
     const parsedKey = await openpgp.readKey({ armoredKey: cleanArmored });
     const fp = normalizePgpFingerprint(parsedKey.getFingerprint());
+    if (!fp || fp.length !== 40) {
+      throw new Error("No se pudo extraer una huella PGP válida (40 hex) de la clave proporcionada.");
+    }
+
+    // Verificar que la llave no esté expirada ni revocada
+    await parsedKey.verifyPrimaryKey();
+
     const userIds = parsedKey.getUserIDs();
-    const resolvedAlias = alias || userIds[0] || `PGP_${fp.slice(-8)}`;
+    const resolvedAlias = String(alias || userIds[0] || `PGP_${fp.slice(-8)}`).trim();
 
     const existing = store.identities[fp];
+    const resolvedTrust =
+      fp === pinnedAdminFp
+        ? TRUST_STATES.MINGUERO
+        : existing?.trustState || TRUST_STATES.ALLY;
+
     store.identities[fp] = {
       fingerprint: fp,
       keyId: fp.slice(-16),
       alias: resolvedAlias,
       publicKeyArmored: cleanArmored,
-      trustState: existing?.trustState || (fp === pinnedAdminFp ? TRUST_STATES.MINGUERO : initialRole),
-      endorsements: existing?.endorsements || [], // Array de fingerprints de Mingueros que avalan
+      trustState: resolvedTrust,
+      endorsements: Array.isArray(existing?.endorsements) ? existing.endorsements : [],
       guildId: existing?.guildId || null,
       mita: existing?.mita || null,
       registeredAt: existing?.registeredAt || new Date().toISOString(),
@@ -104,7 +175,7 @@ export function createPtqviTrustVerifier({
     };
 
     saveStore();
-    return store.identities[fp];
+    return { ...store.identities[fp] };
   }
 
   /**
@@ -118,9 +189,12 @@ export function createPtqviTrustVerifier({
     if (fp === pinnedAdminFp) {
       return {
         fingerprint: fp,
+        alias: store.identities[fp]?.alias || "macondo-claves",
         trustState: TRUST_STATES.MINGUERO,
         isAdmin: true,
-        mitaRemainingChunks: 0
+        mitaRemainingChunks: 0,
+        mitaRequiredChunks: 0,
+        mitaCompletedChunks: 0
       };
     }
 
@@ -130,13 +204,16 @@ export function createPtqviTrustVerifier({
         fingerprint: fp,
         trustState: TRUST_STATES.ALLY,
         isAdmin: false,
-        mitaRemainingChunks: 0
+        mitaRemainingChunks: 0,
+        mitaRequiredChunks: 0,
+        mitaCompletedChunks: 0
       };
     }
 
-    const remaining = record.trustState === TRUST_STATES.MITA && record.mita
-      ? Math.max(0, record.mita.requiredChunks16KB - record.mita.completedChunks16KB)
-      : 0;
+    const isMita = record.trustState === TRUST_STATES.MITA && record.mita;
+    const required = isMita ? Number(record.mita.requiredChunks16KB) || 0 : 0;
+    const completed = isMita ? Number(record.mita.completedChunks16KB) || 0 : 0;
+    const remaining = isMita ? Math.max(0, required - completed) : 0;
 
     return {
       fingerprint: fp,
@@ -144,7 +221,9 @@ export function createPtqviTrustVerifier({
       trustState: record.trustState,
       guildId: record.guildId,
       isAdmin: false,
-      mitaRemainingChunks: remaining
+      mitaRemainingChunks: remaining,
+      mitaRequiredChunks: required,
+      mitaCompletedChunks: completed
     };
   }
 
@@ -162,24 +241,30 @@ export function createPtqviTrustVerifier({
       throw new Error("El mensaje PGP no contiene firmas adjuntas.");
     }
 
-    // Reunir llaves públicas candidatas (admin + identidades registradas)
     const candidateKeys = [];
-    if (adminPublicKeyArmored) {
+    const seenKeyFps = new Set();
+
+    const addCandidateKey = async (armored) => {
+      if (!armored) return;
       try {
-        candidateKeys.push(await openpgp.readKey({ armoredKey: adminPublicKeyArmored }));
+        const keyObj = await openpgp.readKey({ armoredKey: armored });
+        const keyFp = normalizePgpFingerprint(keyObj.getFingerprint());
+        if (keyFp && !seenKeyFps.has(keyFp)) {
+          seenKeyFps.add(keyFp);
+          candidateKeys.push(keyObj);
+        }
       } catch {
-        // Ignorar si no se proveyó clave del admin en opciones
+        // Ignorar llave malformada
       }
+    };
+
+    await addCandidateKey(adminPublicKeyArmored);
+    if (!seenKeyFps.has(pinnedAdminFp)) {
+      await addCandidateKey(DEFAULT_ADMIN_PUBLIC_KEY_ARMORED);
     }
 
     for (const idRecord of Object.values(store.identities)) {
-      if (idRecord.publicKeyArmored) {
-        try {
-          candidateKeys.push(await openpgp.readKey({ armoredKey: idRecord.publicKeyArmored }));
-        } catch {
-          // Ignorar llave malformada
-        }
-      }
+      await addCandidateKey(idRecord.publicKeyArmored);
     }
 
     if (candidateKeys.length === 0) {
@@ -188,23 +273,38 @@ export function createPtqviTrustVerifier({
 
     const verification = await openpgp.verify({
       message: signedMessage,
-      verificationKeys: candidateKeys
+      verificationKeys: candidateKeys,
+      date: new Date()
     });
 
-    const sig = verification.signatures?.[0];
-    if (!sig) {
-      throw new Error("No se encontró una firma verificable en el paquete.");
+    let verifiedSig = null;
+    for (const sig of verification.signatures || []) {
+      try {
+        await sig.verified;
+        verifiedSig = sig;
+        break;
+      } catch {
+        // Probar siguiente firma si hay múltiples
+      }
     }
 
-    await sig.verified;
+    if (!verifiedSig) {
+      throw new Error("Ninguna firma del mensaje PGP pudo verificarse criptográficamente.");
+    }
 
     const matchedKey = candidateKeys.find((k) =>
-      k.getKeys().some((sub) => sub.getKeyID().equals(sig.keyID))
+      k.getKeys().some((sub) => sub.getKeyID().equals(verifiedSig.keyID))
     );
     const signerFp = matchedKey ? normalizePgpFingerprint(matchedKey.getFingerprint()) : "";
 
+    if (!signerFp) {
+      throw new Error("No se pudo resolver la huella digital de la clave firmante.");
+    }
+
     if (Array.isArray(allowedSignerFingerprints) && allowedSignerFingerprints.length > 0) {
-      const normalizedAllowed = allowedSignerFingerprints.map(normalizePgpFingerprint);
+      const normalizedAllowed = allowedSignerFingerprints
+        .map(normalizePgpFingerprint)
+        .filter(Boolean);
       if (!normalizedAllowed.includes(signerFp)) {
         throw new Error(`El firmante (${signerFp}) no está autorizado para esta operación.`);
       }
@@ -225,10 +325,9 @@ export function createPtqviTrustVerifier({
     const result = await verifyCleartextSignature(armoredCatalogPgp, [pinnedAdminFp]);
     const parsed = JSON.parse(result.text);
 
-    // Sincronizar sanciones de Mita o gremios Mingueros si vienen declarados en el manifiesto
     if (Array.isArray(parsed.mitaSentences)) {
       for (const sentence of parsed.mitaSentences) {
-        if (sentence.pgpFingerprint && sentence.requiredChunks16KB > 0) {
+        if (sentence.pgpFingerprint && Number(sentence.requiredChunks16KB) > 0) {
           assignMitaSentence(sentence.pgpFingerprint, {
             reason: sentence.reason || "CATALOG_GOVERNANCE_SANCTION",
             requiredChunks16KB: sentence.requiredChunks16KB,
@@ -253,14 +352,14 @@ export function createPtqviTrustVerifier({
     const cleanId = String(guildId || "").trim().toLowerCase();
     if (!cleanId) throw new Error("El identificador del gremio Minguero es obligatorio.");
 
-    const normalizedFounders = founderFingerprints
-      .map(normalizePgpFingerprint)
-      .filter(Boolean);
+    const normalizedFounders = Array.from(
+      new Set(founderFingerprints.map(normalizePgpFingerprint).filter(Boolean))
+    );
 
     store.guilds[cleanId] = {
       guildId: cleanId,
-      name: name || cleanId.toUpperCase(),
-      targetInfoHashes: targetInfoHashes.map((h) => String(h).toLowerCase()),
+      name: String(name || cleanId.toUpperCase()).trim(),
+      targetInfoHashes: normalizeHashesList(targetInfoHashes),
       members: normalizedFounders,
       createdAt: store.guilds[cleanId]?.createdAt || new Date().toISOString()
     };
@@ -278,14 +377,14 @@ export function createPtqviTrustVerifier({
           mita: null,
           registeredAt: new Date().toISOString()
         };
-      } else {
+      } else if (store.identities[fp].trustState !== TRUST_STATES.MITA) {
         store.identities[fp].trustState = TRUST_STATES.MINGUERO;
         store.identities[fp].guildId = cleanId;
       }
     }
 
     saveStore();
-    return store.guilds[cleanId];
+    return { ...store.guilds[cleanId] };
   }
 
   /**
@@ -296,13 +395,14 @@ export function createPtqviTrustVerifier({
     candidateFingerprint,
     endorserFingerprint,
     guildId,
-    signedEndorsementPgp = ""
+    signedEndorsementPgp = "",
+    requireSignature = true
   }) {
     const candidateFp = normalizePgpFingerprint(candidateFingerprint);
     const endorserFp = normalizePgpFingerprint(endorserFingerprint);
 
-    if (!candidateFp || !endorserFp) {
-      throw new Error("Huellas PGP de candidato y avalador inválidas.");
+    if (!candidateFp || candidateFp.length !== 40 || !endorserFp || endorserFp.length !== 40) {
+      throw new Error("Huellas PGP de candidato y avalador inválidas (se requieren 40 hex).");
     }
     if (candidateFp === endorserFp) {
       throw new Error("Un nodo no puede auto-avalarse como Minguero.");
@@ -313,8 +413,16 @@ export function createPtqviTrustVerifier({
       throw new Error(`El avalador (${endorserFp}) no tiene rango TRUST_MINGUERO.`);
     }
 
+    if (requireSignature && !String(signedEndorsementPgp || "").trim()) {
+      throw new Error("Se requiere firma PGP cleartext ('signedEndorsementPgp') del avalador.");
+    }
+
     if (signedEndorsementPgp) {
-      await verifyCleartextSignature(signedEndorsementPgp, [endorserFp]);
+      const verified = await verifyCleartextSignature(signedEndorsementPgp, [endorserFp]);
+      const signedBodyNorm = String(verified.text || "").replace(/\s+/g, "").toUpperCase();
+      if (!signedBodyNorm.includes(candidateFp)) {
+        throw new Error("La firma PGP del aval no incluye la huella digital del candidato.");
+      }
     }
 
     if (!store.identities[candidateFp]) {
@@ -333,19 +441,20 @@ export function createPtqviTrustVerifier({
 
     const candidate = store.identities[candidateFp];
     if (candidate.trustState === TRUST_STATES.MITA) {
-      throw new Error("El candidato tiene una condena de La Mita activa; debe completarla antes de ser Minguero.");
+      throw new Error(
+        "El candidato tiene una condena de La Mita activa; debe completarla antes de ser Minguero."
+      );
     }
 
     if (!candidate.endorsements.includes(endorserFp)) {
       candidate.endorsements.push(endorserFp);
     }
 
-    // Promoción inmediata si avala el Admin o si se alcanza el quórum M-de-N de Mingueros
-    const promoted = endorserTrust.isAdmin || candidate.endorsements.length >= mingueroQuorum;
+    const promoted = endorserTrust.isAdmin || candidate.endorsements.length >= quorumRequired;
     if (promoted) {
       candidate.trustState = TRUST_STATES.MINGUERO;
       if (guildId) {
-        candidate.guildId = String(guildId).toLowerCase();
+        candidate.guildId = String(guildId).trim().toLowerCase();
         const guild = store.guilds[candidate.guildId];
         if (guild && !guild.members.includes(candidateFp)) {
           guild.members.push(candidateFp);
@@ -360,29 +469,35 @@ export function createPtqviTrustVerifier({
 
     candidate.updatedAt = new Date().toISOString();
     saveStore();
-    return { promoted, candidate };
+    return { promoted, candidate: { ...candidate } };
   }
 
   /* ----------------------------------------------------------------------
      4. LA MITA: CONDENA Y REDENCIÓN POR TRABAJO VERIFICABLE (16 KB)
      ---------------------------------------------------------------------- */
 
-  /**
-   * Impone una condena de La Mita a una identidad PGP (por fraude, suplantación o leeching).
-   * Mientras esté en TRUST_MITA, sus cobros XNO quedan bloqueados hasta servir la cuota.
-   */
   function assignMitaSentence(
     rawFingerprint,
     {
       reason = "PROTOCOL_FRAUD",
-      requiredChunks16KB = CHUNKS_PER_GB, // Por defecto 1 GB (65,536 bloques de 16 KB)
+      requiredChunks16KB = CHUNKS_PER_GB,
       targetInfoHashes = [],
       issuedBy = pinnedAdminFp
     } = {}
   ) {
     const fp = normalizePgpFingerprint(rawFingerprint);
-    if (!fp) throw new Error("Huella PGP inválida para asignar La Mita.");
-    if (fp === pinnedAdminFp) throw new Error("No se puede sancionar la huella maestra del administrador.");
+    const issuerFp = normalizePgpFingerprint(issuedBy) || pinnedAdminFp;
+    if (!fp || fp.length !== 40) throw new Error("Huella PGP inválida para asignar La Mita.");
+    if (fp === pinnedAdminFp) {
+      throw new Error("No se puede sancionar la huella maestra del administrador.");
+    }
+
+    const issuerTrust = resolvePeerTrust(issuerFp);
+    if (!issuerTrust?.isAdmin && issuerTrust?.trustState !== TRUST_STATES.MINGUERO) {
+      throw new Error(
+        "Solo el Administrador o un nodo TRUST_MINGUERO puede emitir una sentencia de La Mita."
+      );
+    }
 
     const existing = store.identities[fp] || {
       fingerprint: fp,
@@ -394,21 +509,29 @@ export function createPtqviTrustVerifier({
       registeredAt: new Date().toISOString()
     };
 
-    // Si ya tenía una Mita activa, acumula la nueva cuota de trabajo
-    const prevRequired = existing.trustState === TRUST_STATES.MITA && existing.mita
-      ? existing.mita.requiredChunks16KB
-      : 0;
-    const prevCompleted = existing.trustState === TRUST_STATES.MITA && existing.mita
-      ? existing.mita.completedChunks16KB
-      : 0;
+    const prevRequired =
+      existing.trustState === TRUST_STATES.MITA && existing.mita
+        ? Number(existing.mita.requiredChunks16KB) || 0
+        : 0;
+    const prevCompleted =
+      existing.trustState === TRUST_STATES.MITA && existing.mita
+        ? Number(existing.mita.completedChunks16KB) || 0
+        : 0;
+
+    const normalizedTargets = normalizeHashesList(targetInfoHashes);
+    const mergedTargets =
+      existing.trustState === TRUST_STATES.MITA && Array.isArray(existing.mita?.targetInfoHashes)
+        ? Array.from(new Set([...existing.mita.targetInfoHashes, ...normalizedTargets]))
+        : normalizedTargets;
 
     existing.trustState = TRUST_STATES.MITA;
     existing.mita = {
-      reason,
-      requiredChunks16KB: prevRequired + Math.max(1, Math.round(requiredChunks16KB)),
+      reason: String(reason || "PROTOCOL_FRAUD").trim(),
+      requiredChunks16KB:
+        prevRequired + Math.max(1, Math.round(Number(requiredChunks16KB) || CHUNKS_PER_GB)),
       completedChunks16KB: prevCompleted,
-      targetInfoHashes: targetInfoHashes.map((h) => String(h).toLowerCase()),
-      issuedBy: normalizePgpFingerprint(issuedBy),
+      targetInfoHashes: mergedTargets,
+      issuedBy: issuerFp,
       assignedAt: new Date().toISOString()
     };
     existing.updatedAt = new Date().toISOString();
@@ -416,39 +539,39 @@ export function createPtqviTrustVerifier({
     store.identities[fp] = existing;
     saveStore();
 
-    events.emit("mita:assigned", { fingerprint: fp, mita: existing.mita });
-    return existing;
+    events.emit("mita:assigned", { fingerprint: fp, mita: { ...existing.mita } });
+    return { ...existing };
   }
 
-  /**
-   * Acredita bloques de 16 KB servidos por un peer en Mita.
-   * Si alcanza el 100% de la cuota, rehabilita automáticamente su estado a `TRUST_ALLY`.
-   */
   function recordMitaWork(rawFingerprint, { infoHash = "", chunks16KB = 0 } = {}) {
     const fp = normalizePgpFingerprint(rawFingerprint);
-    if (!fp || chunks16KB <= 0) return null;
+    const deltaChunks = Number(chunks16KB) || 0;
+    if (!fp || deltaChunks <= 0) return null;
 
     const record = store.identities[fp];
     if (!record || record.trustState !== TRUST_STATES.MITA || !record.mita) {
       return null;
     }
 
-    // Si la condena exige sembrar bobinas específicas, validar que el infoHash coincida
     const targets = record.mita.targetInfoHashes;
-    if (Array.isArray(targets) && targets.length > 0 && infoHash) {
-      if (!targets.includes(String(infoHash).toLowerCase())) {
+    if (Array.isArray(targets) && targets.length > 0) {
+      const cleanHash = String(infoHash || "").trim().toLowerCase();
+      if (!cleanHash || !targets.includes(cleanHash)) {
         return {
           credited: false,
           reason: "INFOHASH_NOT_IN_MITA_SCOPE",
-          remainingChunks16KB: Math.max(0, record.mita.requiredChunks16KB - record.mita.completedChunks16KB)
+          remainingChunks16KB: Math.max(
+            0,
+            record.mita.requiredChunks16KB - record.mita.completedChunks16KB
+          )
         };
       }
     }
 
-    record.mita.completedChunks16KB += chunks16KB;
+    record.mita.completedChunks16KB += deltaChunks;
     record.updatedAt = new Date().toISOString();
+    dirty = true;
 
-    // Verificar cumplimiento total de La Mita
     if (record.mita.completedChunks16KB >= record.mita.requiredChunks16KB) {
       const completedRecord = {
         fingerprint: fp,
@@ -462,6 +585,9 @@ export function createPtqviTrustVerifier({
       record.trustState = TRUST_STATES.ALLY;
       record.mita = null;
       store.completedMitas.push(completedRecord);
+      if (store.completedMitas.length > MAX_COMPLETED_MITA_HISTORY) {
+        store.completedMitas = store.completedMitas.slice(-MAX_COMPLETED_MITA_HISTORY);
+      }
       saveStore();
 
       events.emit("mita:completed", completedRecord);
@@ -478,7 +604,10 @@ export function createPtqviTrustVerifier({
       credited: true,
       rehabilitated: false,
       newTrustState: TRUST_STATES.MITA,
-      remainingChunks16KB: Math.max(0, record.mita.requiredChunks16KB - record.mita.completedChunks16KB)
+      remainingChunks16KB: Math.max(
+        0,
+        record.mita.requiredChunks16KB - record.mita.completedChunks16KB
+      )
     };
   }
 
@@ -495,6 +624,12 @@ export function createPtqviTrustVerifier({
     };
   }
 
+  function flush() {
+    if (dirty) {
+      saveStore();
+    }
+  }
+
   return {
     events,
     registerPublicKey,
@@ -505,6 +640,7 @@ export function createPtqviTrustVerifier({
     submitMingueroEndorsement,
     assignMitaSentence,
     recordMitaWork,
-    getTrustSummary
+    getTrustSummary,
+    flush
   };
 }

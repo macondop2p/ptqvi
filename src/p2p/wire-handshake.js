@@ -9,8 +9,12 @@ import { isStrictNanoAddress } from "../nano/wallet.js";
 export const EXTENSION_NAME = "nanflix_xno_wire";
 export const WIRE_CHUNK_BYTES = 16384; // 16 KB estándar Wire
 const MAX_WIRE_MESSAGE_BYTES = 4096;
+const MITA_FLUSH_THRESHOLD_CHUNKS = 64; // Agrupar cada 1 MB (64 x 16 KB) para no saturar disco
+const MAX_SEEN_RECEIPT_HASHES = 2048;
 
 const PGP_FINGERPRINT_REGEX = /^[0-9A-F]{16,40}$/i;
+const INFOHASH_HEX_REGEX = /^[0-9a-f]{40}$/i;
+const NANO_TX_HASH_REGEX = /^[0-9A-F]{64}$/i;
 
 export const TRUST_STATES = Object.freeze({
   MINGUERO: "TRUST_MINGUERO",
@@ -18,19 +22,35 @@ export const TRUST_STATES = Object.freeze({
   MITA: "TRUST_MITA"
 });
 
-export function normalizeNanoAddress(raw) {
+function decodeWireText(raw) {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw.trim();
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+    return Buffer.from(raw).toString("utf-8").trim();
+  }
+  return "";
+}
+
+export function normalizeInfoHashHex(raw) {
   if (!raw) return "";
-  const str =
-    typeof raw === "string"
-      ? raw.trim()
-      : Buffer.from(raw).toString("utf-8").trim();
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+    return raw.length === 20 ? Buffer.from(raw).toString("hex").toLowerCase() : "";
+  }
+  const clean = String(raw).trim().toLowerCase();
+  return INFOHASH_HEX_REGEX.test(clean) ? clean : "";
+}
+
+export function normalizeNanoAddress(raw) {
+  const str = decodeWireText(raw);
+  if (!str) return "";
   const normalized = str.toLowerCase().replace(/^xrb_/, "nano_");
   return isStrictNanoAddress(normalized) ? normalized : "";
 }
 
 export function normalizePgpFingerprint(raw) {
-  if (!raw) return "";
-  const clean = String(raw).replace(/\s+/g, "").toUpperCase();
+  const str = decodeWireText(raw);
+  if (!str) return "";
+  const clean = str.replace(/\s+/g, "").toUpperCase();
   return PGP_FINGERPRINT_REGEX.test(clean) ? clean : "";
 }
 
@@ -40,21 +60,24 @@ export function peerIdToHex(peerId) {
   if (Buffer.isBuffer(peerId) || peerId instanceof Uint8Array) {
     return Buffer.from(peerId).toString("hex");
   }
-  return String(peerId);
+  return String(peerId).trim();
 }
 
 function decodeJsonBuffer(buf) {
   if (!buf) return null;
   if (typeof buf === "object" && !Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) {
-    return buf;
+    return Array.isArray(buf) ? null : buf;
   }
   if (buf.length > MAX_WIRE_MESSAGE_BYTES) {
     return null;
   }
   try {
-    const rawStr = Buffer.from(buf).toString("utf-8");
-    const match = rawStr.match(/\{[\s\S]*\}/);
-    return match ? JSON.parse(match[0]) : null;
+    const rawStr = Buffer.from(buf).toString("utf-8").trim();
+    const startIdx = rawStr.indexOf("{");
+    const endIdx = rawStr.lastIndexOf("}");
+    if (startIdx === -1 || endIdx <= startIdx) return null;
+    const parsed = JSON.parse(rawStr.slice(startIdx, endIdx + 1));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -71,9 +94,20 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
   const events = new EventEmitter();
   // Map<infoHash, Map<peerId, PeerSessionRecord>>
   const swarmRegistry = new Map();
+  const seenReceiptHashes = new Set();
+
+  function rememberReceiptHash(txHash) {
+    if (seenReceiptHashes.has(txHash)) return false;
+    if (seenReceiptHashes.size >= MAX_SEEN_RECEIPT_HASHES) {
+      const oldest = seenReceiptHashes.values().next().value;
+      if (oldest) seenReceiptHashes.delete(oldest);
+    }
+    seenReceiptHashes.add(txHash);
+    return true;
+  }
 
   function ensurePeerRecord(infoHash, peerId) {
-    const hash = String(infoHash || "").trim().toLowerCase();
+    const hash = normalizeInfoHashHex(infoHash);
     const id = peerIdToHex(peerId);
     if (!hash || !id) return null;
 
@@ -87,19 +121,66 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
         connected: true,
         wallet: "",
         pgpFingerprint: "",
+        pgpClaimed: false,
         trustState: TRUST_STATES.ALLY,
         uploadedChunks16KB: 0,
         downloadedChunks16KB: 0,
         unsettledChunks16KB: 0,
         mitaCreditedChunks16KB: 0,
+        _mitaPendingFlushChunks: 0,
         lastSeenAt: Date.now()
       });
     }
     return peersMap.get(id);
   }
 
+  /**
+   * Fusiona un registro provisional (ej. por IP) hacia el peerId hex definitivo tras handshake.
+   */
+  function aliasPeerRecord(infoHash, oldPeerId, newPeerId) {
+    const hash = normalizeInfoHashHex(infoHash);
+    const oldId = peerIdToHex(oldPeerId);
+    const newId = peerIdToHex(newPeerId);
+    if (!hash || !oldId || !newId || oldId === newId) return;
+
+    const peersMap = swarmRegistry.get(hash);
+    if (!peersMap || !peersMap.has(oldId)) return;
+
+    const oldRec = peersMap.get(oldId);
+    const targetRec = ensurePeerRecord(hash, newId);
+    if (!targetRec) return;
+
+    targetRec.uploadedChunks16KB += oldRec.uploadedChunks16KB || 0;
+    targetRec.downloadedChunks16KB += oldRec.downloadedChunks16KB || 0;
+    targetRec.unsettledChunks16KB += oldRec.unsettledChunks16KB || 0;
+    targetRec.mitaCreditedChunks16KB += oldRec.mitaCreditedChunks16KB || 0;
+    targetRec._mitaPendingFlushChunks += oldRec._mitaPendingFlushChunks || 0;
+    if (!targetRec.wallet && oldRec.wallet) targetRec.wallet = oldRec.wallet;
+    if (!targetRec.pgpFingerprint && oldRec.pgpFingerprint) {
+      targetRec.pgpFingerprint = oldRec.pgpFingerprint;
+      targetRec.pgpClaimed = true;
+    }
+    peersMap.delete(oldId);
+  }
+
+  function flushPendingMitaCredits(infoHash, record) {
+    const hash = normalizeInfoHashHex(infoHash);
+    if (!hash || !record || record._mitaPendingFlushChunks <= 0) return;
+    const toFlush = record._mitaPendingFlushChunks;
+    record._mitaPendingFlushChunks = 0;
+
+    events.emit("mita:progress", {
+      infoHash: hash,
+      peerId: record.peerId,
+      pgpFingerprint: record.pgpFingerprint,
+      creditedChunks16KB: toFlush,
+      totalMitaChunks16KB: record.mitaCreditedChunks16KB
+    });
+  }
+
   function updatePeerIdentity(infoHash, peerId, { wallet, pgpFingerprint } = {}) {
-    const record = ensurePeerRecord(infoHash, peerId);
+    const hash = normalizeInfoHashHex(infoHash);
+    const record = ensurePeerRecord(hash, peerId);
     if (!record) return null;
 
     const validWallet = normalizeNanoAddress(wallet);
@@ -115,6 +196,7 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
 
     if (validFp && record.pgpFingerprint !== validFp) {
       record.pgpFingerprint = validFp;
+      record.pgpClaimed = true;
       changed = true;
     }
 
@@ -130,6 +212,13 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
         : TRUST_STATES.ALLY;
 
     if (record.trustState !== resolvedState) {
+      // Si se descubre tarde que el peer está en MITA, reclasificar deuda acumulada como trabajo de Mita
+      if (resolvedState === TRUST_STATES.MITA && record.unsettledChunks16KB > 0) {
+        record.mitaCreditedChunks16KB += record.unsettledChunks16KB;
+        record._mitaPendingFlushChunks += record.unsettledChunks16KB;
+        record.unsettledChunks16KB = 0;
+        flushPendingMitaCredits(hash, record);
+      }
       record.trustState = resolvedState;
       changed = true;
     }
@@ -137,7 +226,8 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
     record.lastSeenAt = Date.now();
 
     if (changed) {
-      events.emit("peer:verified", { infoHash: String(infoHash).toLowerCase(), ...record });
+      const { _mitaPendingFlushChunks, ...publicSnapshot } = record;
+      events.emit("peer:verified", { infoHash: hash, ...publicSnapshot });
     }
     return record;
   }
@@ -146,10 +236,11 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
    * Contabiliza bloques de 16 KB subidos o descargados y aplica reglas de La Mita.
    */
   function recordChunkTransfer(infoHash, peerId, direction, bytes) {
+    const hash = normalizeInfoHashHex(infoHash);
     const numBytes = Number(bytes) || 0;
-    if (numBytes <= 0) return;
+    if (!hash || numBytes <= 0) return;
 
-    const record = ensurePeerRecord(infoHash, peerId);
+    const record = ensurePeerRecord(hash, peerId);
     if (!record) return;
 
     const chunks = numBytes / WIRE_CHUNK_BYTES;
@@ -164,13 +255,11 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
       // Si el peer que nos sirve está en Mita, acredita trabajo sin acumular deuda XNO
       if (record.trustState === TRUST_STATES.MITA) {
         record.mitaCreditedChunks16KB += chunks;
-        events.emit("mita:progress", {
-          infoHash: String(infoHash).toLowerCase(),
-          peerId: record.peerId,
-          pgpFingerprint: record.pgpFingerprint,
-          creditedChunks16KB: chunks,
-          totalMitaChunks16KB: record.mitaCreditedChunks16KB
-        });
+        record._mitaPendingFlushChunks += chunks;
+
+        if (record._mitaPendingFlushChunks >= MITA_FLUSH_THRESHOLD_CHUNKS) {
+          flushPendingMitaCredits(hash, record);
+        }
       } else {
         // Se acumula incluso si el WALLET_ANNOUNCE llega milisegundos después
         record.unsettledChunks16KB += chunks;
@@ -182,12 +271,13 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
    * Marca un peer como desconectado y lo limpia si no tiene deuda pendiente por liquidar.
    */
   function markPeerDisconnected(infoHash, peerId) {
-    const hash = String(infoHash || "").trim().toLowerCase();
+    const hash = normalizeInfoHashHex(infoHash);
     const id = peerIdToHex(peerId);
     const peersMap = swarmRegistry.get(hash);
     if (!peersMap || !peersMap.has(id)) return;
 
     const record = peersMap.get(id);
+    flushPendingMitaCredits(hash, record);
     record.connected = false;
     record.lastSeenAt = Date.now();
 
@@ -200,7 +290,7 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
   }
 
   function clearSwarm(infoHash) {
-    const hash = String(infoHash || "").trim().toLowerCase();
+    const hash = normalizeInfoHashHex(infoHash);
     if (!hash) return false;
     return swarmRegistry.delete(hash);
   }
@@ -210,16 +300,12 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
    */
   function PtqviNanoWireExtension(wire) {
     this.wire = wire;
-    const identity = getNodeIdentity?.() || {};
-    const localWallet = normalizeNanoAddress(identity.wallet);
-    const localFp = normalizePgpFingerprint(identity.pgpFingerprint);
+    this._infoHash = normalizeInfoHashHex(wire?.torrent?.infoHash);
+    this._provisionalPeerId = peerIdToHex(wire?.peerId || wire?.remoteAddress || "");
 
+    const extPayload = this.onHandshakeExtend();
     if (wire.extendedHandshake) {
-      wire.extendedHandshake.nanflix_xno = localWallet || "";
-      wire.extendedHandshake.ptqvi_trust = {
-        pgpFingerprint: localFp || "",
-        trustState: identity.trustState || TRUST_STATES.MINGUERO
-      };
+      Object.assign(wire.extendedHandshake, extPayload);
     }
 
     if (typeof wire.once === "function") {
@@ -235,12 +321,26 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
 
   PtqviNanoWireExtension.prototype.name = EXTENSION_NAME;
 
+  PtqviNanoWireExtension.prototype.onHandshakeExtend = function () {
+    const identity = getNodeIdentity?.() || {};
+    const localWallet = normalizeNanoAddress(identity.wallet);
+    const localFp = normalizePgpFingerprint(identity.pgpFingerprint);
+
+    return {
+      nanflix_xno: localWallet || "",
+      ptqvi_trust: {
+        pgpFingerprint: localFp || "",
+        trustState: identity.trustState || TRUST_STATES.MINGUERO
+      }
+    };
+  };
+
   PtqviNanoWireExtension.prototype._resolveHash = function () {
-    return String(this._infoHash || this.wire?.torrent?.infoHash || "").toLowerCase();
+    return this._infoHash || normalizeInfoHashHex(this.wire?.torrent?.infoHash);
   };
 
   PtqviNanoWireExtension.prototype._resolvePeerId = function () {
-    return this.wire?.peerId || this._peerId || this.wire?.remoteAddress || "";
+    return peerIdToHex(this.wire?.peerId || this._peerId || this.wire?.remoteAddress || "");
   };
 
   PtqviNanoWireExtension.prototype._announceIdentity = function () {
@@ -268,17 +368,31 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
   };
 
   PtqviNanoWireExtension.prototype.onHandshake = function (infoHash, peerId) {
-    this._infoHash = infoHash;
-    if (peerId) this._peerId = peerId;
+    const normalizedHash = normalizeInfoHashHex(infoHash);
+    if (normalizedHash) {
+      this._infoHash = normalizedHash;
+    }
+
+    const hexId = peerIdToHex(peerId);
+    if (hexId) {
+      this._peerId = hexId;
+      if (this._provisionalPeerId && this._provisionalPeerId !== hexId && this._resolveHash()) {
+        aliasPeerRecord(this._resolveHash(), this._provisionalPeerId, hexId);
+        this._provisionalPeerId = hexId;
+      }
+    }
   };
 
   PtqviNanoWireExtension.prototype.onExtendedHandshake = function (handshake) {
     const hash = this._resolveHash();
     const peerId = this._resolvePeerId();
 
-    if (hash && peerId && handshake) {
-      const remoteWallet = handshake.nanflix_xno || handshake.wallet;
-      const remoteTrust = handshake.ptqvi_trust || {};
+    if (hash && peerId && handshake && typeof handshake === "object") {
+      const remoteWallet = handshake.nanflix_xno ?? handshake.wallet;
+      const remoteTrust =
+        handshake.ptqvi_trust && typeof handshake.ptqvi_trust === "object"
+          ? handshake.ptqvi_trust
+          : {};
       updatePeerIdentity(hash, peerId, {
         wallet: remoteWallet,
         pgpFingerprint: remoteTrust.pgpFingerprint
@@ -300,14 +414,25 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
         wallet: msg.wallet,
         pgpFingerprint: msg.pgpFingerprint
       });
-    } else if (msg.type === "NANO_PAYMENT_RECEIPT") {
-      events.emit("payment:receipt", {
-        infoHash: hash,
-        peerId: peerIdToHex(peerId),
-        txHash: String(msg.txHash || "").trim(),
-        amountXno: Number(msg.amountXno) || 0,
-        recipientWallet: normalizeNanoAddress(msg.destinatario || msg.recipientWallet || "")
-      });
+    } else if (msg.type === "NANO_PAYMENT_RECEIPT" && hash && peerId) {
+      const txHash = decodeWireText(msg.txHash).toUpperCase();
+      const amountXno = Number(msg.amountXno);
+      const recipientWallet = normalizeNanoAddress(msg.destinatario ?? msg.recipientWallet);
+
+      if (
+        NANO_TX_HASH_REGEX.test(txHash) &&
+        Number.isFinite(amountXno) &&
+        amountXno > 0 &&
+        rememberReceiptHash(txHash)
+      ) {
+        events.emit("payment:receipt", {
+          infoHash: hash,
+          peerId,
+          txHash,
+          amountXno,
+          recipientWallet
+        });
+      }
     }
   };
 
@@ -320,15 +445,17 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
     markPeerDisconnected,
     clearSwarm,
     getSwarmSnapshot(infoHash) {
-      const map = swarmRegistry.get(String(infoHash || "").toLowerCase());
+      const hash = normalizeInfoHashHex(infoHash);
+      const map = swarmRegistry.get(hash);
       if (!map) return [];
-      // Purgar al consultar snapshots los peers desconectados sin deuda pendiente
       for (const [id, rec] of map.entries()) {
         if (!rec.connected && (Number(rec.unsettledChunks16KB) || 0) <= 0) {
           map.delete(id);
         }
       }
-      return Array.from(map.values());
+      return Array.from(map.values()).map(
+        ({ _mitaPendingFlushChunks, ...publicRecord }) => publicRecord
+      );
     }
   };
 }

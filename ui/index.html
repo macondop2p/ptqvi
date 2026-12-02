@@ -1,17 +1,25 @@
 <!doctype html>
-<html lang="es" class="h-full">
+<html lang="es" class="h-full dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <!-- Content Security Policy: Protege contra DOM XSS e inyecciones en local/LAN -->
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#020617" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow" />
+    <!-- Content Security Policy: Protege contra DOM XSS, exfiltración y secuestro de formularios -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* https: wss:; img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:;"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* https: wss:; img-src 'self' data: blob:; media-src 'self' blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self';"
     />
-    <meta name="theme-color" content="#020617" />
+
     <title>PTQVI // Nodo Dedicado P2P, La Tulpa &amp; Taquilla Nano (XNO)</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23f59e0b'/></svg>" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='%23f59e0b'/></svg>"
+    />
     <link rel="manifest" href="manifest.json" />
+    <link rel="preload" href="styles.css" as="style" />
     <link rel="stylesheet" href="styles.css" />
 
     <!-- Web Components Modulares de la Interfaz -->
@@ -21,9 +29,14 @@
     <script src="components/peerwallets.js" defer></script>
     <script src="components/details-panel.js" defer></script>
     <script src="components/modals-container.js" defer></script>
+
+    <!-- Controladores y Orquestador Principal (ejecución diferida en orden) -->
+    <script src="opciones-der.js" defer></script>
+    <script src="ui-buttons.js" defer></script>
+    <script src="app.js" defer></script>
   </head>
 
-  <body class="bg-slate-950 text-slate-200 h-screen h-dvh flex flex-col font-sans select-none overflow-hidden">
+  <body class="bg-slate-950 text-slate-200 min-h-dvh h-dvh flex flex-col font-sans select-none overflow-hidden">
     <!-- Barra Superior: Estado de La Tulpa (3 Piedras + 2 Llamas), Wallet Node y Botones -->
     <nanflix-header></nanflix-header>
 
@@ -31,7 +44,7 @@
       <!-- Barra Lateral: Filtros de Enjambres, Mingueros y La Mita -->
       <nanflix-sidebar id="ptqvi-sidebar" class="shrink-0 hidden md:block"></nanflix-sidebar>
 
-      <main class="flex-grow flex flex-col min-w-0 min-h-0 bg-slate-950">
+      <main id="ptqvi-main-content" tabindex="-1" class="flex-grow flex flex-col min-w-0 min-h-0 bg-slate-950">
         <!-- Tabla Principal de Bobinas Sembradas en Disco + Liquidación XNO -->
         <nanflix-torrents-table class="flex-grow overflow-y-auto"></nanflix-torrents-table>
 
@@ -45,9 +58,10 @@
     <!-- Contenedor de Modales (Sembrar archivo, Añadir Magnet, Billetera Node, Gobernanza PGP) -->
     <nanflix-modals></nanflix-modals>
 
-    <!-- Controladores y Orquestador Principal (opciones-der.js crea #torrent-context-menu con sus listeners) -->
-    <script src="opciones-der.js" defer></script>
-    <script src="ui-buttons.js" defer></script>
-    <script src="app.js" defer></script>
+    <noscript>
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950 text-amber-400 p-6 text-center font-mono text-sm">
+        [PTQVI NODE] Habilita JavaScript en tu navegador para operar la consola de La Tulpa.
+      </div>
+    </noscript>
   </body>
 </html>
