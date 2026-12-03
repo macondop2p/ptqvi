@@ -355,7 +355,7 @@ class NanflixModals extends HTMLElement {
     }
     if (balanceEl) {
       const bal = Number(window.appState?.saldoWallet || 0);
-      balanceEl.textContent = `${bal.toFixed(6)} XNO`;
+      balanceEl.textContent = `${bal.toFixed(10)} XNO`;
     }
     if (rpcBadge) {
       const rpcOk = Boolean(window.appState?.tulpa?.stoneNanoRpc);

@@ -4,10 +4,21 @@
    ======================================================================== */
 
 class NanflixTorrentsTable extends HTMLElement {
+  static DEFAULT_PIECE_PRICE_XNO = 0.0000000001; // 1 CHK = 10^-10 XNO (16 KB)
+  static CHKS_PER_XNO = 10_000_000_000;
+
   constructor() {
     super();
     this._initialized = false;
+    this._pinnedEconHash = null;
     this._onTorrentsUpdated = () => this.renderizar();
+    this._onDocumentClick = (e) => {
+      if (!this._pinnedEconHash) return;
+      if (!e.target.closest("[data-econ-cell]")) {
+        this._pinnedEconHash = null;
+        this._syncPinnedPopovers();
+      }
+    };
   }
 
   connectedCallback() {
@@ -23,10 +34,7 @@ class NanflixTorrentsTable extends HTMLElement {
                 <th scope="col" class="p-2.5">Peers</th>
                 <th scope="col" class="p-2.5">Vel. Bajada</th>
                 <th scope="col" class="p-2.5">Vel. Subida</th>
-                <th scope="col" class="p-2.5">Gasto/Pieza</th>
-                <th scope="col" class="p-2.5">Ganancia/Pieza</th>
-                <th scope="col" class="p-2.5">Ganancias Est.</th>
-                <th scope="col" class="p-2.5">Saldo Wallet</th>
+                <th scope="col" class="p-2.5">Ganancias (XNO / CHK)</th>
                 <th scope="col" class="p-2.5 text-right">Acciones</th>
               </tr>
             </thead>
@@ -39,19 +47,21 @@ class NanflixTorrentsTable extends HTMLElement {
     }
 
     document.addEventListener("ptqvi:torrents-updated", this._onTorrentsUpdated);
+    document.addEventListener("click", this._onDocumentClick);
     this.renderizar();
   }
 
   disconnectedCallback() {
     document.removeEventListener("ptqvi:torrents-updated", this._onTorrentsUpdated);
+    document.removeEventListener("click", this._onDocumentClick);
   }
 
   _bindEvents() {
     const tbody = this.querySelector("#torrents-table-body");
     if (!tbody) return;
 
-    // Delegación de clic izquierdo: copiar magnet, abrir menú contextual o seleccionar bobina
     tbody.addEventListener("click", async (e) => {
+      // 1. Copiar Magnet Link
       const copyBtn = e.target.closest("[data-copy-magnet]");
       if (copyBtn) {
         e.stopPropagation();
@@ -78,6 +88,17 @@ class NanflixTorrentsTable extends HTMLElement {
         return;
       }
 
+      // 2. Fijar / alternar desglose económico XNO (11 decimales / deci-CHK)
+      const econCell = e.target.closest("[data-econ-cell]");
+      if (econCell) {
+        e.stopPropagation();
+        const hash = econCell.getAttribute("data-econ-cell") || "";
+        this._pinnedEconHash = this._pinnedEconHash === hash ? null : hash;
+        this._syncPinnedPopovers();
+        return;
+      }
+
+      // 3. Menú contextual (botón ⋮)
       const menuBtn = e.target.closest("[data-context-trigger]");
       if (menuBtn) {
         const infoHash = menuBtn.getAttribute("data-context-trigger") || "";
@@ -88,14 +109,25 @@ class NanflixTorrentsTable extends HTMLElement {
         return;
       }
 
+      // 4. Selección de fila
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
       const infoHash = row.getAttribute("data-infohash");
       this._seleccionarFila(infoHash, true);
     });
 
-    // Soporte de teclado (Enter / Espacio / Shift+F10 / ContextMenu) sobre fila enfocada
+    // Soporte de teclado (Enter / Espacio / Shift+F10 / ContextMenu)
     tbody.addEventListener("keydown", (e) => {
+      const econCell = e.target.closest("[data-econ-cell]");
+      if (econCell && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        e.stopPropagation();
+        const hash = econCell.getAttribute("data-econ-cell") || "";
+        this._pinnedEconHash = this._pinnedEconHash === hash ? null : hash;
+        this._syncPinnedPopovers();
+        return;
+      }
+
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
       const infoHash = row.getAttribute("data-infohash");
@@ -121,12 +153,25 @@ class NanflixTorrentsTable extends HTMLElement {
       }
     });
 
-    // Selección visual al abrir menú contextual
     tbody.addEventListener("contextmenu", (e) => {
       const row = e.target.closest("tr[data-infohash]");
       if (!row) return;
       const infoHash = row.getAttribute("data-infohash");
       this._seleccionarFila(infoHash, false);
+    });
+  }
+
+  _syncPinnedPopovers() {
+    const cells = this.querySelectorAll("[data-econ-cell]");
+    cells.forEach((cell) => {
+      const hash = cell.getAttribute("data-econ-cell");
+      const popover = cell.querySelector("[data-econ-popover]");
+      const isPinned = Boolean(this._pinnedEconHash && this._pinnedEconHash === hash);
+      cell.setAttribute("aria-expanded", String(isPinned));
+      if (popover) {
+        popover.classList.toggle("hidden", !isPinned);
+        popover.classList.toggle("block", isPinned);
+      }
     });
   }
 
@@ -153,6 +198,21 @@ class NanflixTorrentsTable extends HTMLElement {
     }
   }
 
+  _formatXnoExact(value, decimals = 11) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num === 0) return "0.0000000000";
+    const fixed11 = num.toFixed(decimals);
+    return fixed11.endsWith("0") ? num.toFixed(10) : fixed11;
+  }
+
+  _formatChkFromXno(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || num <= 0) return "0 CHK";
+    const chk = num * NanflixTorrentsTable.CHKS_PER_XNO;
+    const formatted = Number.isInteger(chk) ? chk.toLocaleString("es-ES") : chk.toFixed(1);
+    return `${formatted} CHK`;
+  }
+
   _normalizarPorcentaje(torrent) {
     if (torrent.done === true) return 100;
     const raw = Number(torrent.progress);
@@ -177,6 +237,110 @@ class NanflixTorrentsTable extends HTMLElement {
     return `${Math.round(bytesPerSec)} B/s`;
   }
 
+  _crearCeldaEconomiaUnificada({
+    infoHash,
+    isLicensed,
+    boothSharePct,
+    tarifaPieza,
+    gastoBobinaXNO,
+    gananciaPiezaCabina,
+    gananciaGeneradaXNO,
+    saldoGlobal
+  }) {
+    const td = document.createElement("td");
+    td.className = "p-2.5 relative";
+
+    const isPinned = Boolean(this._pinnedEconHash && this._pinnedEconHash === infoHash);
+
+    const wrapper = document.createElement("div");
+    wrapper.setAttribute("data-econ-cell", infoHash);
+    wrapper.setAttribute("tabindex", "0");
+    wrapper.setAttribute("role", "button");
+    wrapper.setAttribute("aria-expanded", String(isPinned));
+    wrapper.title = "Pasa el cursor o haz clic para ver gasto, ganancias y saldo exacto";
+    wrapper.className =
+      "group relative inline-flex items-center gap-1.5 cursor-pointer select-none tabular-nums focus:outline-none focus:ring-1 focus:ring-cyan-500/60 rounded px-1 py-0.5 -mx-1 hover:bg-slate-800/80";
+
+    const mainVal = document.createElement("span");
+    mainVal.className = "text-emerald-400 font-bold whitespace-nowrap";
+    mainVal.textContent = `+${this._formatXnoExact(gananciaGeneradaXNO)} XNO`;
+
+    const badgeInfo = document.createElement("span");
+    badgeInfo.className =
+      "text-[10px] text-slate-400 group-hover:text-cyan-300 border border-slate-700/80 rounded px-1 leading-tight";
+    badgeInfo.textContent = "ⓘ";
+
+    wrapper.appendChild(mainVal);
+    wrapper.appendChild(badgeInfo);
+
+    // Popover con desglose completo a 10–11 decimales + equivalente CHK
+    const popover = document.createElement("div");
+    popover.setAttribute("data-econ-popover", "true");
+    popover.className = `${
+      isPinned ? "block" : "hidden group-hover:block group-focus:block"
+    } absolute right-0 top-full mt-1.5 z-30 min-w-[295px] rounded-lg bg-slate-950/95 border border-slate-700/90 shadow-2xl p-2.5 text-[11px] text-slate-200 backdrop-blur-sm`;
+
+    const header = document.createElement("div");
+    header.className =
+      "flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 pb-1.5 mb-1.5 border-b border-slate-800";
+    header.innerHTML = `<span>Contabilidad XNO / CHK</span><span class="text-cyan-400">${
+      isLicensed ? `Reparto ${boothSharePct}% Cabina` : `Reparto ${boothSharePct}% Libre`
+    }</span>`;
+    popover.appendChild(header);
+
+    const rows = [
+      {
+        label: "Gasto / Pieza (16 KB):",
+        value: `-${this._formatXnoExact(tarifaPieza)} XNO (${this._formatChkFromXno(tarifaPieza)})`,
+        cls: "text-rose-400"
+      },
+      {
+        label: "Gasto Acumulado:",
+        value: `-${this._formatXnoExact(gastoBobinaXNO)} XNO`,
+        cls: "text-rose-400"
+      },
+      {
+        label: "Ganancia / Pieza:",
+        value: `+${this._formatXnoExact(gananciaPiezaCabina)} XNO (${this._formatChkFromXno(gananciaPiezaCabina)})`,
+        cls: "text-amber-400"
+      },
+      {
+        label: "Ganancias Generadas:",
+        value: `+${this._formatXnoExact(gananciaGeneradaXNO)} XNO (${this._formatChkFromXno(gananciaGeneradaXNO)})`,
+        cls: "text-emerald-400 font-bold"
+      },
+      {
+        label: "Saldo Wallet Nodo:",
+        value: `${this._formatXnoExact(saldoGlobal)} XNO`,
+        cls: "text-cyan-400 font-semibold",
+        divider: true
+      }
+    ];
+
+    rows.forEach((item) => {
+      const line = document.createElement("div");
+      line.className = item.divider
+        ? "flex items-center justify-between gap-3 pt-1.5 mt-1.5 border-t border-slate-800 whitespace-nowrap"
+        : "flex items-center justify-between gap-3 py-0.5 whitespace-nowrap";
+
+      const lbl = document.createElement("span");
+      lbl.className = "text-slate-400";
+      lbl.textContent = item.label;
+
+      const val = document.createElement("span");
+      val.className = `${item.cls} tabular-nums`;
+      val.textContent = item.value;
+
+      line.appendChild(lbl);
+      line.appendChild(val);
+      popover.appendChild(line);
+    });
+
+    wrapper.appendChild(popover);
+    td.appendChild(wrapper);
+    return td;
+  }
+
   renderizar(torrentsOverride, filterOverride) {
     const tbody = this.querySelector("#torrents-table-body");
     if (!tbody) return;
@@ -189,7 +353,11 @@ class NanflixTorrentsTable extends HTMLElement {
 
     const activeFilter = filterOverride || window.appState?.currentFilter || "todos";
     const selectedHash = String(window.appState?.selectedInfoHash || "").toLowerCase();
-    const tarifaPieza = Number(window.appState?.precioPorPiezaXNO) || 0.00001;
+    const configuredPrice = Number(window.appState?.precioPorPiezaXNO);
+    const tarifaPieza =
+      Number.isFinite(configuredPrice) && configuredPrice > 0
+        ? configuredPrice
+        : NanflixTorrentsTable.DEFAULT_PIECE_PRICE_XNO;
     const saldoGlobal = Number(window.appState?.saldoWallet) || 0;
 
     const filtrados = allTorrents.filter((t) => {
@@ -209,7 +377,7 @@ class NanflixTorrentsTable extends HTMLElement {
     if (filtrados.length === 0) {
       const emptyTr = document.createElement("tr");
       const emptyTd = document.createElement("td");
-      emptyTd.colSpan = 11;
+      emptyTd.colSpan = 8;
       emptyTd.className = "p-4 text-center text-slate-400";
       emptyTd.textContent =
         allTorrents.length === 0
@@ -231,17 +399,29 @@ class NanflixTorrentsTable extends HTMLElement {
       const isSeeding = Boolean(t.done) || pctNum >= 100;
       const isManifest = String(t.role || "").toUpperCase() === "CATALOG_MANIFEST";
       const isLicensed = Boolean(t.creatorWallet);
-      const boothShareRatio = isLicensed ? 0.3 : 0.9;
+      const boothShareRatio = isLicensed
+        ? Number(window.appState?.boothShareLicensed) || 0.4
+        : Number(window.appState?.boothShareFree) || 0.9;
+      const boothSharePct = Math.round(boothShareRatio * 100);
 
       const uploadedChunks16KB = Number.isFinite(Number(t.uploadedChunks16KB))
         ? Number(t.uploadedChunks16KB)
         : (Number(t.uploadedBytes || t.uploaded || 0)) / 16384;
 
+      const downloadedChunks16KB = Number.isFinite(Number(t.downloadedChunks16KB))
+        ? Number(t.downloadedChunks16KB)
+        : (Number(t.downloadedBytes || t.downloaded || 0)) / 16384;
+
       const gananciaPiezaCabina = tarifaPieza * boothShareRatio;
-      const gananciaEstXNO =
-        typeof t.estimatedEarningsXNO === "number"
+      const gananciaGeneradaXNO =
+        typeof t.earnedXno === "number"
+          ? t.earnedXno
+          : typeof t.estimatedEarningsXNO === "number"
           ? t.estimatedEarningsXNO
           : uploadedChunks16KB * gananciaPiezaCabina;
+
+      const gastoBobinaXNO =
+        typeof t.spentXno === "number" ? t.spentXno : downloadedChunks16KB * tarifaPieza;
 
       const tr = document.createElement("tr");
       tr.setAttribute("data-infohash", infoHash);
@@ -322,30 +502,19 @@ class NanflixTorrentsTable extends HTMLElement {
       tdUp.className = "p-2.5 text-emerald-400";
       tdUp.textContent = this._formatearVelocidadDesdeTorrent(t, "up");
 
-      // 7. Gasto / Pieza (16 KB)
-      const tdGastoPieza = document.createElement("td");
-      tdGastoPieza.className = "p-2.5 text-rose-400";
-      tdGastoPieza.textContent = `${tarifaPieza.toFixed(5)} XNO`;
+      // 7. Ganancias (XNO) unificadas + popover de detalle a 10-11 decimales
+      const tdEconomia = this._crearCeldaEconomiaUnificada({
+        infoHash,
+        isLicensed,
+        boothSharePct,
+        tarifaPieza,
+        gastoBobinaXNO,
+        gananciaPiezaCabina,
+        gananciaGeneradaXNO,
+        saldoGlobal
+      });
 
-      // 8. Ganancia Neta Cabina / Pieza (30% licenciada / 90% libre)
-      const tdGananciaPieza = document.createElement("td");
-      tdGananciaPieza.className = "p-2.5 text-amber-400";
-      tdGananciaPieza.title = isLicensed
-        ? "Reparto cabina: 30% (obra con creador registrado)"
-        : "Reparto cabina: 90% (obra libre comunitaria)";
-      tdGananciaPieza.textContent = `${gananciaPiezaCabina.toFixed(6)} XNO`;
-
-      // 9. Ganancias Estimadas
-      const tdGananciaEst = document.createElement("td");
-      tdGananciaEst.className = "p-2.5 text-emerald-400 font-bold";
-      tdGananciaEst.textContent = `+${gananciaEstXNO.toFixed(6)} XNO`;
-
-      // 10. Saldo Wallet del Nodo
-      const tdSaldo = document.createElement("td");
-      tdSaldo.className = "p-2.5 text-cyan-400";
-      tdSaldo.textContent = `${saldoGlobal.toFixed(4)} XNO`;
-
-      // 11. Botón de menú contextual
+      // 8. Botón de menú contextual
       const tdAcciones = document.createElement("td");
       tdAcciones.className = "p-2.5 text-right";
 
@@ -365,10 +534,7 @@ class NanflixTorrentsTable extends HTMLElement {
       tr.appendChild(tdPeers);
       tr.appendChild(tdDown);
       tr.appendChild(tdUp);
-      tr.appendChild(tdGastoPieza);
-      tr.appendChild(tdGananciaPieza);
-      tr.appendChild(tdGananciaEst);
-      tr.appendChild(tdSaldo);
+      tr.appendChild(tdEconomia);
       tr.appendChild(tdAcciones);
 
       fragment.appendChild(tr);

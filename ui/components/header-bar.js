@@ -3,11 +3,18 @@
    ubicacion: ui/components/header-bar.js
    ======================================================================== */
 
+const CHKS_PER_XNO = 10_000_000_000;
+
 class NanflixHeader extends HTMLElement {
   constructor() {
     super();
     this._initialized = false;
     this._dom = {};
+    this._onStateSync = () => {
+      if (window.appState) {
+        this.actualizarEstadoTulpa(window.appState);
+      }
+    };
   }
 
   connectedCallback() {
@@ -72,7 +79,7 @@ class NanflixHeader extends HTMLElement {
             class="bg-slate-950 border border-slate-800 hover:bg-slate-800 px-3 py-1.5 rounded-lg flex items-center gap-2 transition-colors">
             <span id="wallet-badge" class="w-2.5 h-2.5 rounded-full bg-amber-400" aria-hidden="true"></span>
             <span class="text-xs font-mono text-cyan-400" id="toolbar-wallet-address">nano_sin_configurar</span>
-            <span class="text-xs font-mono text-emerald-400 font-bold" id="toolbar-wallet-balance">0.0000 XNO</span>
+            <span class="text-xs font-mono text-emerald-400 font-bold tabular-nums" id="toolbar-wallet-balance">0.0000000000 XNO</span>
           </button>
         </header>`;
 
@@ -81,9 +88,17 @@ class NanflixHeader extends HTMLElement {
       this._initialized = true;
     }
 
+    document.addEventListener("ptqvi:state-updated", this._onStateSync);
+    document.addEventListener("ptqvi:torrents-updated", this._onStateSync);
+
     if (window.appState) {
       this.actualizarEstadoTulpa(window.appState);
     }
+  }
+
+  disconnectedCallback() {
+    document.removeEventListener("ptqvi:state-updated", this._onStateSync);
+    document.removeEventListener("ptqvi:torrents-updated", this._onStateSync);
   }
 
   _cacheDOMReferences() {
@@ -117,9 +132,24 @@ class NanflixHeader extends HTMLElement {
     });
   }
 
+  _formatXnoFromState(state) {
+    // Priorizar RAW exacto (BigInt) si está disponible para evitar truncamientos previos a 6 decimales
+    const rawStr = String(state.saldoWalletRaw || state.balanceRaw || "").trim();
+    if (/^\d+$/.test(rawStr) && rawStr !== "0") {
+      const padded = BigInt(rawStr).toString().padStart(31, "0");
+      const intPart = padded.slice(0, -30);
+      const frac10 = padded.slice(-30, -20);
+      return `${intPart}.${frac10}`;
+    }
+
+    const num = Number(state.saldoWallet);
+    if (!Number.isFinite(num)) return "0.0000000000";
+    return num.toFixed(10);
+  }
+
   /**
-   * Hidrata visualmente las 3 Piedras, 2 Llamas, estado de API y wallet del nodo
-   * Invocado periódicamente desde ui/app.js -> actualizarIndicadoresTulpaDOM()
+   * Hidrata visualmente las 3 Piedras, 2 Llamas, estado de API y wallet del nodo.
+   * Invocado desde ui/app.js -> actualizarIndicadoresTulpaDOM() y eventos ptqvi:state-updated.
    */
   actualizarEstadoTulpa(state = {}) {
     if (!this._initialized) return;
@@ -158,29 +188,40 @@ class NanflixHeader extends HTMLElement {
       this._dom.flameYellow.setAttribute("aria-label", `Llama Amarilla Red: ${yellowOn ? "aliados conectados" : "sin aliados"}`);
     }
 
+    const w = String(state.myWallet || "").trim().toLowerCase().replace(/^xrb_/, "nano_");
+    const hasWallet = w.length >= 64;
+
     if (this._dom.walletBadge) {
-      this._dom.walletBadge.className = apiOk
-        ? "w-2.5 h-2.5 rounded-full bg-emerald-400"
-        : "w-2.5 h-2.5 rounded-full bg-rose-400";
+      if (!apiOk) {
+        this._dom.walletBadge.className = "w-2.5 h-2.5 rounded-full bg-rose-400";
+      } else if (!hasWallet) {
+        this._dom.walletBadge.className = "w-2.5 h-2.5 rounded-full bg-amber-400";
+      } else {
+        this._dom.walletBadge.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
+      }
     }
 
-    const w = String(state.myWallet || "").trim();
     if (this._dom.walletAddress) {
-      this._dom.walletAddress.textContent = w.length >= 64
+      this._dom.walletAddress.textContent = hasWallet
         ? `${w.slice(0, 10)}...${w.slice(-6)}`
         : (w || "nano_sin_configurar");
     }
 
+    const formattedXno = this._formatXnoFromState(state);
+    const totalChk = Math.round(Number(formattedXno) * CHKS_PER_XNO);
+
     if (this._dom.walletBtn) {
       this._dom.walletBtn.title = w
-        ? `Billetera del nodo: ${w}`
+        ? `Billetera: ${w} | Saldo: ${formattedXno} XNO (${totalChk.toLocaleString("es-ES")} CHK)`
         : "Configurar billetera Nano (XNO) del nodo";
     }
 
-    if (this._dom.walletBalance && typeof state.saldoWallet === "number") {
-      this._dom.walletBalance.textContent = `${state.saldoWallet.toFixed(4)} XNO`;
+    if (this._dom.walletBalance && (state.saldoWallet !== undefined || state.saldoWalletRaw !== undefined)) {
+      this._dom.walletBalance.textContent = `${formattedXno} XNO`;
     }
   }
 }
 
-customElements.define("nanflix-header", NanflixHeader);
+if (!customElements.get("nanflix-header")) {
+  customElements.define("nanflix-header", NanflixHeader);
+}

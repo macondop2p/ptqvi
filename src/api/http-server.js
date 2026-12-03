@@ -80,6 +80,16 @@ export function startPtqviHttpServer({
       applyCorsHeaders(req, res);
 
       if (req.method === "OPTIONS") {
+        // Garantizar que el navegador autorice X-PTQVI-Token en peticiones cross-origin (puerto 80 -> 9000)
+        const existingAllowHeaders = String(res.getHeader("Access-Control-Allow-Headers") || "");
+        if (!existingAllowHeaders.toLowerCase().includes("x-ptqvi-token")) {
+          res.setHeader(
+            "Access-Control-Allow-Headers",
+            existingAllowHeaders
+              ? `${existingAllowHeaders}, Content-Type, X-PTQVI-Token`
+              : "Content-Type, X-PTQVI-Token"
+          );
+        }
         res.writeHead(204);
         res.end();
         return;
@@ -104,13 +114,18 @@ export function startPtqviHttpServer({
       if (await handlePublicGovernanceRoutes(req, res, pathname)) return;
       if (await handlePublicTorrentRoutes(req, res, pathname)) return;
 
-      // 3. Guardia de autorización administrativa para mutaciones
-      if (req.method !== "GET" && req.method !== "HEAD" && !isAuthorizedAdminMutation(req)) {
+      // 3. Guardia de autorización administrativa para mutaciones y endpoints privados
+      const isMutation = req.method !== "GET" && req.method !== "HEAD";
+      const isAuthorized = isMutation
+        ? isAuthorizedAdminMutation(req)
+        : hasValidAdminToken(req);
+
+      if (!isAuthorized) {
         sendJson(res, 401, {
           ok: false,
           error: adminToken
             ? "Token de administración PTQVI requerido."
-            : "Mutación bloqueada: configura PTQVI_ADMIN_TOKEN para acceso remoto."
+            : "Acceso administrativo bloqueado: configura PTQVI_ADMIN_TOKEN."
         });
         return;
       }

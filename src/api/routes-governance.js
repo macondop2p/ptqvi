@@ -6,6 +6,7 @@
 import { HttpError, sendJson, readJsonBody } from "./http-utils.js";
 
 const RPC_HEALTH_CACHE_TTL_MS = 2000;
+const RAW_PER_DECI_CHK = 10000000000000000000n; // 10^19 raw = 0.1 CHK (10^-11 XNO)
 
 function withTimeout(promise, ms, label = "RPC timeout") {
   let timerId = null;
@@ -16,6 +17,17 @@ function withTimeout(promise, ms, label = "RPC timeout") {
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timerId) clearTimeout(timerId);
   });
+}
+
+function rawToExactXnoNumber(rawString) {
+  try {
+    const clean = String(rawString || "0").trim();
+    if (!/^\d+$/.test(clean) || clean === "0") return 0;
+    const deciChk = BigInt(clean) / RAW_PER_DECI_CHK;
+    return Number((Number(deciChk) / 1e11).toFixed(11));
+  } catch {
+    return 0;
+  }
 }
 
 export function createGovernanceRoutesHandler({
@@ -29,10 +41,17 @@ export function createGovernanceRoutesHandler({
 }) {
   let cachedNanoHealth = null;
   let cachedNanoHealthAt = 0;
+  let cachedNanoWallet = "";
 
   async function queryNanoHealth(nodeWallet) {
     const now = Date.now();
-    if (cachedNanoHealth && now - cachedNanoHealthAt < RPC_HEALTH_CACHE_TTL_MS) {
+    const cleanWallet = String(nodeWallet || "").trim().toLowerCase();
+
+    if (
+      cachedNanoHealth &&
+      cachedNanoWallet === cleanWallet &&
+      now - cachedNanoHealthAt < RPC_HEALTH_CACHE_TTL_MS
+    ) {
       return cachedNanoHealth;
     }
 
@@ -40,6 +59,7 @@ export function createGovernanceRoutesHandler({
       connected: false,
       blocksChecked: 0,
       blocksUnchecked: 0,
+      balanceRaw: "0",
       balanceXno: 0
     };
 
@@ -48,10 +68,10 @@ export function createGovernanceRoutesHandler({
     }
 
     const calls = [withTimeout(nanoBridge.callRpc("block_count"), 1500, "block_count timeout")];
-    if (nodeWallet) {
+    if (cleanWallet) {
       calls.push(
         withTimeout(
-          nanoBridge.callRpc("account_info", { account: nodeWallet }),
+          nanoBridge.callRpc("account_info", { account: cleanWallet }),
           1500,
           "account_info timeout"
         )
@@ -68,16 +88,14 @@ export function createGovernanceRoutesHandler({
 
     if (accountRes?.status === "fulfilled" && accountRes.value) {
       health.connected = true;
-      try {
-        const microXno = BigInt(accountRes.value.balance || "0") / 1000000000000000000000000n;
-        health.balanceXno = Number(microXno) / 1e6;
-      } catch {
-        health.balanceXno = 0;
-      }
+      const rawBal = String(accountRes.value.balance || "0").trim();
+      health.balanceRaw = /^\d+$/.test(rawBal) ? rawBal : "0";
+      health.balanceXno = rawToExactXnoNumber(health.balanceRaw);
     }
 
     cachedNanoHealth = health;
     cachedNanoHealthAt = now;
+    cachedNanoWallet = cleanWallet;
     return health;
   }
 
@@ -98,6 +116,11 @@ export function createGovernanceRoutesHandler({
           config?.economics?.rawPerChunk16KB ||
           "100000000000000000000"
       );
+
+      const seederShareLicensed =
+        Number(config?.economics?.seederShareLicensed ?? config?.nano?.seederShareLicensed) || 0.4;
+      const seederShareFree =
+        Number(config?.economics?.seederShareFree ?? config?.nano?.seederShareFree) || 0.9;
 
       const tulpaState = {
         stoneWebTorrent: Boolean(swarmStats.running),
@@ -126,6 +149,8 @@ export function createGovernanceRoutesHandler({
         nano: {
           walletAddress: nodeWallet,
           rawPerChunk16KB,
+          seederShareLicensed,
+          seederShareFree,
           ...nanoHealth
         },
         pgp: trustStats
@@ -136,6 +161,16 @@ export function createGovernanceRoutesHandler({
     if (req.method === "GET" && pathname === "/api/trust") {
       const summary = trustVerifier?.getTrustSummary ? trustVerifier.getTrustSummary() : {};
       sendJson(res, 200, { ok: true, ...summary });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/payments") {
+      const history = paymentEngine?.getRecentPayments
+        ? paymentEngine.getRecentPayments()
+        : paymentEngine?.getLedger
+          ? paymentEngine.getLedger()
+          : [];
+      sendJson(res, 200, { ok: true, count: history.length, payments: history });
       return true;
     }
 

@@ -19,6 +19,9 @@ window.appState = Object.assign(
     adminToken: localStorage.getItem("ptqvi_admin_token") || "",
     myWallet: localStorage.getItem("nanflix_wallet") || "",
     saldoWallet: 0,
+    saldoWalletRaw: "0",
+    boothShareLicensed: 0.4, // 40% seeders en política licenciada 50/40/10
+    boothShareFree: 0.9,     // 90% seeders en política libre 0/90/10
     chunksRecibidos: 0,
     chunksEnviados: 0,
     montoAcumulado: 0,
@@ -56,11 +59,18 @@ function toSafeBigIntChunks(value) {
   return BigInt(Math.round(num));
 }
 
+function getBoothShareNumerator(isLicensed) {
+  const ratio = isLicensed
+    ? Number(window.appState?.boothShareLicensed) || 0.4
+    : Number(window.appState?.boothShareFree) || 0.9;
+  return BigInt(Math.max(0, Math.round(ratio * 100))); // Base 100 (ej. 40n o 90n)
+}
+
 /**
  * Conversión exacta de BigInt (raw) a string/number XNO sin desbordar Number.MAX_SAFE_INTEGER
  */
-function rawToXnoString(rawBigInt, decimals = 10) {
-  const value = typeof rawBigInt === "bigint" ? rawBigInt : BigInt(rawBigInt || "0");
+function rawToXnoString(rawBigInt, decimals = 11) {
+  const value = typeof rawBigInt === "bigint" ? rawBigInt : BigInt(String(rawBigInt || "0").trim() || "0");
   const isNegative = value < 0n;
   const abs = isNegative ? -value : value;
 
@@ -71,7 +81,7 @@ function rawToXnoString(rawBigInt, decimals = 10) {
   return `${isNegative ? "-" : ""}${whole.toString()}.${fracFull}`;
 }
 
-function rawToXnoNumber(rawBigInt, decimals = 10) {
+function rawToXnoNumber(rawBigInt, decimals = 11) {
   return Number(rawToXnoString(rawBigInt, decimals));
 }
 
@@ -147,6 +157,7 @@ async function iniciarServiciosNanoWallet(walletOverride = null) {
         `💰 Nodo PTQVI embolsó ${res.pocketedCount} bloque(s) XNO pendientes.`,
         "exito"
       );
+      await sincronizarConDemonioPtqvi();
     }
   } catch (err) {
     if (err?.status === 401) {
@@ -164,7 +175,7 @@ async function iniciarServiciosNanoWallet(walletOverride = null) {
 }
 
 /**
- * Normaliza los objetos torrent provenientes de /api/torrents al contrato de la UI
+ * Normaliza los objetos torrent provenientes de /api/torrents al contrato de la UI (11 decimales / deci-CHK)
  */
 function normalizarTorrentsDesdeApi(rawList) {
   if (!Array.isArray(rawList)) return [];
@@ -175,11 +186,18 @@ function normalizarTorrentsDesdeApi(rawList) {
     const normalizedProgress =
       t.done === true ? 1 : rawProgress > 1 ? rawProgress / 100 : rawProgress;
 
-    const upChunks = Number(t.uploadedChunks16KB) || 0;
-    const downChunks = Number(t.downloadedChunks16KB) || 0;
-    const isFreeCommunity = !t.creatorWallet;
-    const shareNumerator = isFreeCommunity ? 9n : 3n;
-    const estRaw = (activeRawPorPieza * toSafeBigIntChunks(upChunks) * shareNumerator) / 10n;
+    const upChunks = Math.max(0, Number(t.uploadedChunks16KB) || 0);
+    const downChunks = Math.max(0, Number(t.downloadedChunks16KB) || 0);
+    const isLicensed = Boolean(t.creatorWallet);
+    const sharePct = getBoothShareNumerator(isLicensed);
+
+    const estEarnedRaw = (activeRawPorPieza * toSafeBigIntChunks(upChunks) * sharePct) / 100n;
+    const estSpentRaw = activeRawPorPieza * toSafeBigIntChunks(downChunks);
+
+    const earnedXno =
+      typeof t.earnedXno === "number" ? t.earnedXno : rawToXnoNumber(estEarnedRaw, 11);
+    const spentXno =
+      typeof t.spentXno === "number" ? t.spentXno : rawToXnoNumber(estSpentRaw, 11);
 
     return {
       ...t,
@@ -189,7 +207,9 @@ function normalizarTorrentsDesdeApi(rawList) {
       uploadSpeed: Number(t.uploadSpeed) || (Number(t.uploadSpeedKB) || 0) * 1024,
       uploadedBytes: Number(t.uploadedBytes) || upChunks * 16384,
       downloadedBytes: Number(t.downloadedBytes) || downChunks * 16384,
-      estimatedEarningsXNO: rawToXnoNumber(estRaw, 10)
+      earnedXno,
+      spentXno,
+      estimatedEarningsXNO: earnedXno
     };
   });
 }
@@ -264,35 +284,43 @@ function procesarLogsDemonioPtqvi(rawLogs) {
 /**
  * Selecciona una bobina en el estado global y sincroniza panel de detalles y peers
  */
+let _isSelectingTorrent = false;
+
 function seleccionarTorrent(infoHash, targetTab = null) {
+  if (_isSelectingTorrent) return;
   const normalized = String(infoHash || "").trim().toLowerCase();
   if (!normalized) return;
 
-  const torrentObj =
-    window.appState.torrents.find((t) => t.infoHash === normalized) || null;
+  _isSelectingTorrent = true;
+  try {
+    const torrentObj =
+      window.appState.torrents.find((t) => t.infoHash === normalized) || null;
 
-  if (!torrentObj && window.appState.torrents.length > 0) {
-    window.appState.selectedInfoHash = "";
-  } else {
-    window.appState.selectedInfoHash = normalized;
-  }
-
-  const panelComponent = document.querySelector("nanflix-details-panel");
-  if (panelComponent) {
-    if (typeof panelComponent.mostrarDetalleTorrent === "function") {
-      panelComponent.mostrarDetalleTorrent(torrentObj || { infoHash: normalized });
-    } else if (typeof panelComponent.renderizar === "function") {
-      panelComponent.renderizar(torrentObj);
+    if (!torrentObj && window.appState.torrents.length > 0) {
+      window.appState.selectedInfoHash = "";
+    } else {
+      window.appState.selectedInfoHash = normalized;
     }
-  }
 
-  const peersComponent = document.querySelector("nanflix-peerwallets");
-  if (peersComponent && typeof peersComponent.renderizar === "function") {
-    peersComponent.renderizar(torrentObj?.peers || [], torrentObj ? normalized : "");
-  }
+    const panelComponent = document.querySelector("nanflix-details-panel");
+    if (panelComponent) {
+      if (typeof panelComponent.mostrarDetalleTorrent === "function") {
+        panelComponent.mostrarDetalleTorrent(torrentObj || { infoHash: normalized });
+      } else if (typeof panelComponent.renderizar === "function") {
+        panelComponent.renderizar(torrentObj);
+      }
+    }
 
-  if (targetTab && torrentObj) {
-    cambiarTabDetalle(targetTab);
+    const peersComponent = document.querySelector("nanflix-peerwallets");
+    if (peersComponent && typeof peersComponent.renderizar === "function") {
+      peersComponent.renderizar(torrentObj?.peers || [], torrentObj ? normalized : "");
+    }
+
+    if (targetTab && torrentObj) {
+      cambiarTabDetalle(targetTab);
+    }
+  } finally {
+    _isSelectingTorrent = false;
   }
 }
 
@@ -345,10 +373,17 @@ async function sincronizarConDemonioPtqvi() {
   let nextPollMs = 3000;
 
   try {
-    const [statusData, torrentsData] = await Promise.all([
+    const [statusRes, torrentsRes] = await Promise.allSettled([
       ptqviApiRequest("/status"),
       ptqviApiRequest("/torrents")
     ]);
+
+    if (statusRes.status !== "fulfilled") {
+      throw statusRes.reason || new Error("Sin respuesta de /api/status");
+    }
+
+    const statusData = statusRes.value;
+    const torrentsData = torrentsRes.status === "fulfilled" ? torrentsRes.value : null;
 
     if (statusData.nano?.rawPerChunk16KB) {
       try {
@@ -356,11 +391,18 @@ async function sincronizarConDemonioPtqvi() {
         if (parsedRaw > 0n) {
           activeRawPorPieza = parsedRaw;
           window.RAW_POR_PIEZA = parsedRaw;
-          window.appState.precioPorPiezaXNO = rawToXnoNumber(parsedRaw, 10);
+          window.appState.precioPorPiezaXNO = rawToXnoNumber(parsedRaw, 11);
         }
       } catch {
         // Mantiene tarifa por defecto si no es BigInt válido
       }
+    }
+
+    if (Number.isFinite(Number(statusData.nano?.seederShareLicensed))) {
+      window.appState.boothShareLicensed = Number(statusData.nano.seederShareLicensed);
+    }
+    if (Number.isFinite(Number(statusData.nano?.seederShareFree))) {
+      window.appState.boothShareFree = Number(statusData.nano.seederShareFree);
     }
 
     const wasDisconnected = !window.appState.apiConnected;
@@ -368,7 +410,11 @@ async function sincronizarConDemonioPtqvi() {
     window.appState.nodeName = statusData.nodeName || "PTQVI-NODE";
     window.appState.tulpa = statusData.tulpa || window.appState.tulpa;
     window.appState.pgpSummary = statusData.pgp || {};
-    window.appState.torrents = normalizarTorrentsDesdeApi(torrentsData.torrents);
+
+    if (torrentsData) {
+      window.appState.torrents = normalizarTorrentsDesdeApi(torrentsData.torrents);
+      procesarLogsDemonioPtqvi(torrentsData.logs);
+    }
 
     if (wasDisconnected) {
       registrarHandshakeLog(
@@ -377,14 +423,24 @@ async function sincronizarConDemonioPtqvi() {
       );
     }
 
-    procesarLogsDemonioPtqvi(torrentsData.logs);
-
     if (statusData.nano?.walletAddress) {
       window.appState.myWallet = statusData.nano.walletAddress;
       localStorage.setItem("nanflix_wallet", statusData.nano.walletAddress);
     }
-    if (typeof statusData.nano?.balanceXno === "number") {
-      window.appState.saldoWallet = statusData.nano.balanceXno;
+
+    // Priorizar balanceRaw (BigInt exacto) para evitar truncamiento de 6 decimales desde el servidor
+    const rawBalanceStr = String(
+      statusData.nano?.balanceRaw ?? statusData.nano?.saldoRaw ?? ""
+    ).trim();
+    if (/^\d+$/.test(rawBalanceStr)) {
+      window.appState.saldoWalletRaw = rawBalanceStr;
+      window.appState.saldoWallet = rawToXnoNumber(BigInt(rawBalanceStr), 11);
+    } else if (
+      statusData.nano?.balanceXno !== undefined &&
+      statusData.nano?.balanceXno !== null &&
+      Number.isFinite(Number(statusData.nano.balanceXno))
+    ) {
+      window.appState.saldoWallet = Number(statusData.nano.balanceXno);
     }
 
     // Recalcular contadores de bloques de 16 KB desde la telemetría real del nodo
@@ -395,17 +451,23 @@ async function sincronizarConDemonioPtqvi() {
     for (const t of window.appState.torrents) {
       const up = Math.max(0, Number(t.uploadedChunks16KB) || 0);
       const down = Math.max(0, Number(t.downloadedChunks16KB) || 0);
-      const shareNum = t.creatorWallet ? 3n : 9n; // 30% con creador, 90% obra libre
+      const sharePct = getBoothShareNumerator(Boolean(t.creatorWallet));
 
       totalUpChunks += up;
       totalDownChunks += down;
-      totalIngresosRaw += (activeRawPorPieza * toSafeBigIntChunks(up) * shareNum) / 10n;
+      totalIngresosRaw += (activeRawPorPieza * toSafeBigIntChunks(up) * sharePct) / 100n;
     }
 
-    window.p2pStats.chunksEnviados = totalUpChunks;
-    window.p2pStats.ingresosRaw = totalIngresosRaw;
-    window.p2pStats.chunksRecibidos = totalDownChunks;
-    window.p2pStats.gastosRaw = activeRawPorPieza * toSafeBigIntChunks(totalDownChunks);
+    const totalGastosRaw = activeRawPorPieza * toSafeBigIntChunks(totalDownChunks);
+
+    if (totalUpChunks > 0 || window.p2pStats.chunksEnviados === 0) {
+      window.p2pStats.chunksEnviados = totalUpChunks;
+      window.p2pStats.ingresosRaw = totalIngresosRaw;
+    }
+    if (totalDownChunks > 0 || window.p2pStats.chunksRecibidos === 0) {
+      window.p2pStats.chunksRecibidos = totalDownChunks;
+      window.p2pStats.gastosRaw = totalGastosRaw;
+    }
 
     actualizarIndicadoresTulpaDOM();
     actualizarMetricasLiquidacion();
@@ -433,11 +495,9 @@ function actualizarIndicadoresTulpaDOM() {
     headerComponent.actualizarEstadoTulpa(window.appState);
   }
 
-  const walletEl = document.getElementById("toolbar-wallet-address");
-  const w = window.appState.myWallet;
-  if (walletEl && w && w.length >= 64) {
-    walletEl.textContent = `${w.slice(0, 10)}...${w.slice(-6)}`;
-  }
+  document.dispatchEvent(
+    new CustomEvent("ptqvi:state-updated", { detail: { state: window.appState } })
+  );
 }
 
 function sincronizarTablaTorrentsDOM(torrents) {
@@ -502,10 +562,10 @@ function hidratarEstadisticasDesdeBD() {
       const iRaw = BigInt(item.gananciaRaw || "0");
 
       if (gRaw > 0n && !item.gastoTotal) {
-        item.gastoTotal = rawToXnoNumber(gRaw, 10);
+        item.gastoTotal = rawToXnoNumber(gRaw, 11);
       }
       if (iRaw > 0n && !item.gananciaTotal) {
-        item.gananciaTotal = rawToXnoNumber(iRaw, 10);
+        item.gananciaTotal = rawToXnoNumber(iRaw, 11);
       }
 
       acumuladoRecibidos += Number(item.piezasRecibidas) || 0;
@@ -531,7 +591,7 @@ function hidratarEstadisticasDesdeBD() {
 function sincronizarAppState() {
   window.appState.chunksRecibidos = window.p2pStats.chunksRecibidos;
   window.appState.chunksEnviados = window.p2pStats.chunksEnviados;
-  window.appState.montoAcumulado = rawToXnoNumber(window.p2pStats.gastosRaw, 10);
+  window.appState.montoAcumulado = rawToXnoNumber(window.p2pStats.gastosRaw, 11);
 }
 
 /**
@@ -544,10 +604,10 @@ function registrarTransaccionP2P(infoHash, tipo, piezas) {
 
   const piezasEscaladas = BigInt(Math.round(numPiezas * 1000000));
   const torrentMeta = window.appState.torrents.find((t) => t.infoHash === cleanHash);
-  const shareNumerator = torrentMeta && !torrentMeta.creatorWallet ? 9n : 3n;
+  const sharePct = getBoothShareNumerator(Boolean(torrentMeta?.creatorWallet));
 
   if (tipo === "upload") {
-    const deltaRaw = (activeRawPorPieza * piezasEscaladas * shareNumerator) / 10000000n;
+    const deltaRaw = (activeRawPorPieza * piezasEscaladas * sharePct) / 100000000n;
     window.p2pStats.chunksEnviados += numPiezas;
     window.p2pStats.ingresosRaw += deltaRaw;
   } else if (tipo === "download") {
@@ -581,12 +641,12 @@ function registrarTransaccionP2P(infoHash, tipo, piezas) {
       const deltaRaw = (activeRawPorPieza * piezasEscaladas) / 1000000n;
       reg.piezasRecibidas = (Number(reg.piezasRecibidas) || 0) + numPiezas;
       reg.gastoRaw = (BigInt(reg.gastoRaw || "0") + deltaRaw).toString();
-      reg.gastoTotal = rawToXnoNumber(BigInt(reg.gastoRaw), 10);
+      reg.gastoTotal = rawToXnoNumber(BigInt(reg.gastoRaw), 11);
     } else {
-      const deltaRaw = (activeRawPorPieza * piezasEscaladas * shareNumerator) / 10000000n;
+      const deltaRaw = (activeRawPorPieza * piezasEscaladas * sharePct) / 100000000n;
       reg.piezasEnviadas = (Number(reg.piezasEnviadas) || 0) + numPiezas;
       reg.gananciaRaw = (BigInt(reg.gananciaRaw || "0") + deltaRaw).toString();
-      reg.gananciaTotal = rawToXnoNumber(BigInt(reg.gananciaRaw), 10);
+      reg.gananciaTotal = rawToXnoNumber(BigInt(reg.gananciaRaw), 11);
     }
     window.guardarBDTorrents(db);
   }
@@ -602,8 +662,8 @@ function actualizarMetricasLiquidacion() {
   sincronizarAppState();
 
   const panelComponent = document.querySelector("nanflix-details-panel");
-  const gastosStr = rawToXnoString(window.p2pStats.gastosRaw, 10);
-  const ingresosStr = rawToXnoString(window.p2pStats.ingresosRaw, 10);
+  const gastosStr = rawToXnoString(window.p2pStats.gastosRaw, 11);
+  const ingresosStr = rawToXnoString(window.p2pStats.ingresosRaw, 11);
 
   if (panelComponent && typeof panelComponent.actualizarLiquidaciones === "function") {
     panelComponent.actualizarLiquidaciones({
