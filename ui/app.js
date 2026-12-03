@@ -18,6 +18,7 @@ window.appState = Object.assign(
     apiConnected: false,
     adminToken: localStorage.getItem("ptqvi_admin_token") || "",
     myWallet: localStorage.getItem("nanflix_wallet") || "",
+    hasNodeSeed: false,
     saldoWallet: 0,
     saldoWalletRaw: "0",
     boothShareLicensed: 0.4, // 40% seeders en política licenciada 50/40/10
@@ -34,7 +35,8 @@ window.appState = Object.assign(
       stoneNanoRpc: false,
       stonePgp: false,
       flameBlueRouting: false,
-      flameYellowAllies: false
+      flameYellowAllies: false,
+      hasNodeSeed: false
     },
     torrents: [],
     seederLogs: [],
@@ -70,7 +72,8 @@ function getBoothShareNumerator(isLicensed) {
  * Conversión exacta de BigInt (raw) a string/number XNO sin desbordar Number.MAX_SAFE_INTEGER
  */
 function rawToXnoString(rawBigInt, decimals = 11) {
-  const value = typeof rawBigInt === "bigint" ? rawBigInt : BigInt(String(rawBigInt || "0").trim() || "0");
+  const value =
+    typeof rawBigInt === "bigint" ? rawBigInt : BigInt(String(rawBigInt || "0").trim() || "0");
   const isNegative = value < 0n;
   const abs = isNegative ? -value : value;
 
@@ -405,10 +408,16 @@ async function sincronizarConDemonioPtqvi() {
       window.appState.boothShareFree = Number(statusData.nano.seederShareFree);
     }
 
+    const canSign = Boolean(statusData.nano?.hasNodeSeed ?? statusData.tulpa?.hasNodeSeed);
     const wasDisconnected = !window.appState.apiConnected;
     window.appState.apiConnected = true;
     window.appState.nodeName = statusData.nodeName || "PTQVI-NODE";
-    window.appState.tulpa = statusData.tulpa || window.appState.tulpa;
+    window.appState.hasNodeSeed = canSign;
+    window.appState.tulpa = {
+      ...window.appState.tulpa,
+      ...(statusData.tulpa || {}),
+      hasNodeSeed: canSign
+    };
     window.appState.pgpSummary = statusData.pgp || {};
 
     if (torrentsData) {
@@ -428,7 +437,7 @@ async function sincronizarConDemonioPtqvi() {
       localStorage.setItem("nanflix_wallet", statusData.nano.walletAddress);
     }
 
-    // Priorizar balanceRaw (BigInt exacto) para evitar truncamiento de 6 decimales desde el servidor
+    // Priorizar balanceRaw (BigInt exacto) para evitar truncamiento de decimales desde el servidor
     const rawBalanceStr = String(
       statusData.nano?.balanceRaw ?? statusData.nano?.saldoRaw ?? ""
     ).trim();
@@ -472,6 +481,12 @@ async function sincronizarConDemonioPtqvi() {
     actualizarIndicadoresTulpaDOM();
     actualizarMetricasLiquidacion();
     sincronizarTablaTorrentsDOM(window.appState.torrents);
+
+    // Si el modal de billetera está abierto, sincronizar su saldo e insignia firmante en vivo
+    const walletModal = document.getElementById("modal-wallet");
+    if (walletModal && !walletModal.classList.contains("hidden")) {
+      document.querySelector("nanflix-modals")?._syncWalletModalFields?.();
+    }
 
     if (window.appState.selectedInfoHash) {
       seleccionarTorrent(window.appState.selectedInfoHash);

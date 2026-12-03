@@ -66,7 +66,7 @@ export function xnoToRawBigInt(montoXNO) {
   return BigInt(entero + decimal.padEnd(30, "0").slice(0, 30));
 }
 
-export function rawToXnoNumber(rawStr, decimals = 10) {
+export function rawToXnoNumber(rawStr, decimals = 11) {
   try {
     const raw = BigInt(String(rawStr || "0"));
     if (raw <= 0n) return 0;
@@ -194,12 +194,22 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   );
 
   const apiKey = String(process.env.PTQVI_NANO_RPC_KEY || config?.nano?.apiKey || "").trim();
-  const passphrase = String(process.env.PTQVI_KEYSTORE_PASS || config?.nano?.passphrase || "");
+  let runtimePassphrase = String(process.env.PTQVI_KEYSTORE_PASS || config?.nano?.passphrase || "");
+
+  function getActivePassphrase() {
+    return String(process.env.PTQVI_KEYSTORE_PASS || runtimePassphrase || "");
+  }
+
+  function setKeystorePassphrase(nextPassphrase) {
+    runtimePassphrase = String(nextPassphrase || "");
+  }
+
   const remoteTimeoutMs = Number(config?.nano?.rpcTimeoutMs) || 5000;
   const localTimeoutMs = Number(config?.nano?.localRpcTimeoutMs) || 2000;
 
   let txQueue = Promise.resolve();
   let sweepInFlight = false;
+  let watchOnlyNotified = false;
   const processedReceiveHashes = new Set();
   let pocketPollTimer = null;
 
@@ -211,12 +221,21 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
     processedReceiveHashes.add(hash);
   }
 
+  /**
+   * Indica si el nodo dispone de semilla/keystore para firmar bloques send/receive.
+   */
+  function hasNodeSeed() {
+    const envSeed = String(process.env.PTQVI_NANO_SEED || "").trim().toUpperCase();
+    if (HEX_64_REGEX.test(envSeed)) return true;
+    return Boolean(keystorePath && fs.existsSync(keystorePath));
+  }
+
   function getActiveWalletAddress() {
     const configured = normalizeNanoAddress(config?.nano?.nodeWalletAddress);
     const hasValidConfig = isStrictNanoAddress(configured);
 
     try {
-      const seed = loadNodeSeed({ keystorePath, passphrase });
+      const seed = loadNodeSeed({ keystorePath, passphrase: getActivePassphrase() });
       const derived = deriveNanoAccount(seed, accountIndex).address;
       if (hasValidConfig && configured !== derived) {
         console.warn(
@@ -306,7 +325,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         throw new Error("El monto a enviar debe ser mayor a 0 XNO.");
       }
 
-      const seed = loadNodeSeed({ keystorePath, passphrase });
+      const seed = loadNodeSeed({ keystorePath, passphrase: getActivePassphrase() });
       const { secretKey, address: fromAddress } = deriveNanoAccount(seed, accountIndex);
 
       if (recipient === fromAddress) {
@@ -326,7 +345,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
       const currentBalanceRaw = BigInt(accountInfo.balance || "0");
       if (currentBalanceRaw < rawAmount) {
         throw new Error(
-          `Saldo insuficiente en nodo PTQVI (${rawToXnoNumber(currentBalanceRaw, 10)} XNO < ${amountXno} XNO)`
+          `Saldo insuficiente en nodo PTQVI (${rawToXnoNumber(currentBalanceRaw, 11)} XNO < ${amountXno} XNO)`
         );
       }
 
@@ -445,7 +464,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
 
       const amountRaw = BigInt(String(info.amount || "0"));
       const minRaw = xnoToRawBigInt(minAmountXno);
-      const amountXno = rawToXnoNumber(amountRaw, 10);
+      const amountXno = rawToXnoNumber(amountRaw, 11);
 
       if (amountRaw <= 0n || (minRaw > 0n && amountRaw < minRaw)) {
         return {
@@ -478,6 +497,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
 
   /**
    * Embolsa (receive/open) un bloque pendiente específico de forma serializada.
+   * En modo watch-only (sin semilla/keystore), omite la firma sin inundar los logs.
    */
   function pocketPendingBlock(sendHash, amountRaw) {
     const cleanHash = String(sendHash || "").trim().toUpperCase();
@@ -491,11 +511,23 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
     if (!HEX_64_REGEX.test(cleanHash) || amountBig <= 0n || processedReceiveHashes.has(cleanHash)) {
       return Promise.resolve(null);
     }
+
+    if (!hasNodeSeed()) {
+      if (!watchOnlyNotified) {
+        watchOnlyNotified = true;
+        console.warn(
+          "[PTQVI NANO] Modo watch-only activo (sin PTQVI_NANO_SEED ni nano-keystore.json): los depósitos pendientes se embolsarán al configurar la semilla."
+        );
+      }
+      return Promise.resolve(null);
+    }
+
+    watchOnlyNotified = false;
     rememberReceiveHash(cleanHash);
 
     const task = async () => {
       try {
-        const seed = loadNodeSeed({ keystorePath, passphrase });
+        const seed = loadNodeSeed({ keystorePath, passphrase: getActivePassphrase() });
         const { secretKey, publicKey, address } = deriveNanoAccount(seed, accountIndex);
 
         let accountInfo = null;
@@ -548,7 +580,7 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
         });
 
         const receiveHash = String(processResp?.hash || hash).toUpperCase();
-        const amountXno = rawToXnoNumber(amountBig, 10);
+        const amountXno = rawToXnoNumber(amountBig, 11);
         events.emit("tx:received", { receiveHash, sendHash: cleanHash, address, amountXno });
         return receiveHash;
       } catch (err) {
@@ -568,6 +600,8 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
    */
   async function sweepReceivableBlocks() {
     if (sweepInFlight) return 0;
+    if (!hasNodeSeed()) return 0;
+
     const address = getActiveWalletAddress();
     if (!address) return 0;
 
@@ -625,6 +659,8 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
   return {
     events,
     keystorePath,
+    hasNodeSeed,
+    setKeystorePassphrase,
     getActiveWalletAddress,
     callRpc,
     sendNano,

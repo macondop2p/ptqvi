@@ -5,126 +5,25 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import WebTorrent from "webtorrent";
 import { WIRE_CHUNK_BYTES } from "./wire-handshake.js";
-import { buildNanflixMagnetURI, isStrictNanoAddress } from "../nano/wallet.js";
+import { buildNanflixMagnetURI } from "../nano/wallet.js";
 import { buildTorrentBufferFromFile } from "./torrent-builder.js";
 import { createSeederRegistry, normalizeInfoHash } from "./seeder-registry.js";
+import {
+  VIDEO_EXT_REGEX,
+  extractBtihFromMagnet,
+  extractCreatorWalletFromMagnet,
+  buildCanonicalMagnet,
+  sanitizeFilename,
+  normalizeCreatorWallet,
+  isSubPath,
+  resolveUniqueTargetPath
+} from "./seeder-utils.js";
+import { createSeederWireGate } from "./seeder-wire-gate.js";
 
-const VALID_MAGNET_BTIH_REGEX = /^magnet:\?.*xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)/i;
-const VIDEO_EXT_REGEX = /\.(mp4|webm|mkv|m4v|ogg|mov)$/i;
 const MAX_BROWSER_MONITOR_LOGS = 120;
-const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
-
-// Políticas de control BEP-10 (DHT habilitado para descubrimiento, descarga condicionada a PGP + XNO)
-const BEP10_HANDSHAKE_TIMEOUT_MS = 8000;
-const BEP10_RECHECK_INTERVAL_MS = 500;
-const WIRE_LOG_COOLDOWN_MS = 15000;
-
-function base32ToHex40(base32Str) {
-  const clean = String(base32Str || "").trim().toLowerCase();
-  if (clean.length !== 32) return "";
-
-  let bits = 0;
-  let value = 0;
-  const bytes = [];
-
-  for (const ch of clean) {
-    const idx = BASE32_ALPHABET.indexOf(ch);
-    if (idx === -1) return "";
-    value = (value << 5) | idx;
-    bits += 5;
-    if (bits >= 8) {
-      bytes.push((value >>> (bits - 8)) & 0xff);
-      bits -= 8;
-    }
-  }
-
-  return bytes.length === 20 ? Buffer.from(bytes).toString("hex") : "";
-}
-
-function extractBtihFromMagnet(magnetURI) {
-  const match = String(magnetURI || "")
-    .trim()
-    .match(VALID_MAGNET_BTIH_REGEX);
-  if (!match) return "";
-
-  const rawBtih = match[1].toLowerCase();
-  return rawBtih.length === 32 ? base32ToHex40(rawBtih) : rawBtih;
-}
-
-function extractCreatorWalletFromMagnet(magnetURI) {
-  const match = String(magnetURI || "").match(
-    /(?:[?&])(?:creator_wallet|creator)=((?:nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59})(?:&|$)/i
-  );
-  if (!match) return "";
-  const normalized = match[1].toLowerCase().replace(/^xrb_/, "nano_");
-  return isStrictNanoAddress(normalized) ? normalized : "";
-}
-
-function buildCanonicalMagnet(btih, { name = "", creatorWallet = "", trackers = [] } = {}) {
-  if (creatorWallet) {
-    return buildNanflixMagnetURI({
-      infoHash: btih,
-      name,
-      creatorWallet,
-      trackers
-    });
-  }
-
-  const params = [`xt=urn:btih:${btih}`];
-  if (name) {
-    params.push(`dn=${encodeURIComponent(name)}`);
-  }
-  for (const tr of trackers) {
-    const cleanTr = String(tr || "").trim();
-    if (cleanTr) {
-      params.push(`tr=${encodeURIComponent(cleanTr)}`);
-    }
-  }
-  return `magnet:?${params.join("&")}`;
-}
-
-function sanitizeFilename(rawName, fallback = "rollo.bin") {
-  const base = path.basename(String(rawName || "").trim());
-  const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
-  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : fallback;
-}
-
-function normalizeCreatorWallet(rawWallet) {
-  const clean = String(rawWallet || "")
-    .trim()
-    .toLowerCase()
-    .replace(/^xrb_/, "nano_");
-  if (!clean) return "";
-  if (!isStrictNanoAddress(clean)) {
-    throw new Error(`creatorWallet inválida: ${rawWallet}`);
-  }
-  return clean;
-}
-
-function isSubPath(parentDir, candidatePath) {
-  const resolvedParent = path.resolve(parentDir);
-  const resolvedCandidate = path.resolve(candidatePath);
-  return (
-    resolvedCandidate !== resolvedParent &&
-    resolvedCandidate.startsWith(resolvedParent + path.sep)
-  );
-}
-
-function resolveUniqueTargetPath(targetDir, safeBaseName, sourcePath) {
-  const candidate = path.join(targetDir, safeBaseName);
-  if (!fs.existsSync(candidate) || path.resolve(sourcePath) === candidate) {
-    return candidate;
-  }
-
-  const ext = path.extname(safeBaseName);
-  const stem = path.basename(safeBaseName, ext);
-  const suffix = crypto.randomBytes(2).toString("hex");
-  return path.join(targetDir, `${stem}_${suffix}${ext}`);
-}
 
 /**
  * Crea el motor P2P persistente en disco para el nodo dedicado PTQVI.
@@ -151,12 +50,11 @@ export function createPtqviSeederEngine({
 
   const announceTrackers = Array.from(new Set([localTrackerUrl, ...bootstrapTrackers]));
 
-  // DHT permanece habilitado para descubrimiento descentralizado si caen los trackers
+  // DHT habilitado para descubrimiento descentralizado; descarga condicionada por seeder-wire-gate.js
   const client = new WebTorrent({ dht: true });
 
   const inFlightSeeds = new Map();
   const inFlightMagnets = new Map();
-  const peerLogCooldowns = new Map();
 
   // Buffer circular de logs estructurados para monitoría desde el navegador (/api/torrents)
   const monitorLogs = [];
@@ -188,58 +86,11 @@ export function createPtqviSeederEngine({
     return entry;
   }
 
-  function shouldLogPeerEvent(infoHash, peerId) {
-    const key = `${infoHash}:${peerId}`;
-    const now = Date.now();
-    const lastTs = peerLogCooldowns.get(key) || 0;
-    if (now - lastTs < WIRE_LOG_COOLDOWN_MS) {
-      return false;
-    }
-    peerLogCooldowns.set(key, now);
-
-    if (peerLogCooldowns.size > 500) {
-      for (const [k, ts] of peerLogCooldowns.entries()) {
-        if (now - ts >= WIRE_LOG_COOLDOWN_MS) peerLogCooldowns.delete(k);
-      }
-    }
-    return true;
-  }
-
-  /**
-   * Evalúa si el peer presentó billetera Nano (XNO) + huella PGP válida vía BEP-10.
-   */
-  function isPeerAuthorizedForTransfer(infoHash, peerId) {
-    if (!wireManager?.getSwarmSnapshot) return false;
-    const cleanPeerId = String(peerId || "").trim().toLowerCase();
-    if (!cleanPeerId) return false;
-
-    const snapshot = wireManager.getSwarmSnapshot(infoHash);
-    if (!Array.isArray(snapshot)) return false;
-
-    const peerRecord = snapshot.find(
-      (p) => String(p?.peerId || "").trim().toLowerCase() === cleanPeerId
-    );
-    if (!peerRecord) return false;
-
-    const wallet = String(peerRecord.wallet || "").trim().toLowerCase().replace(/^xrb_/, "nano_");
-    const hasValidWallet = isStrictNanoAddress(wallet);
-
-    const fingerprint = String(peerRecord.pgpFingerprint || "")
-      .replace(/\s+/g, "")
-      .toUpperCase();
-    const hasValidFingerprint = /^[A-F0-9]{40}$/.test(fingerprint);
-
-    if (!hasValidWallet || !hasValidFingerprint) {
-      return false;
-    }
-
-    // Si existe trustVerifier con lista de revocación/sanciones, verificar que no esté bloqueado
-    if (trustVerifier?.isFingerprintBanned && trustVerifier.isFingerprintBanned(fingerprint)) {
-      return false;
-    }
-
-    return true;
-  }
+  const { attachWireTracking } = createSeederWireGate({
+    wireManager,
+    trustVerifier,
+    pushMonitorLog
+  });
 
   client.on("error", (err) => {
     pushMonitorLog("error", "CLIENT", err?.message || String(err));
@@ -256,189 +107,6 @@ export function createPtqviSeederEngine({
     return client.torrents.find((t) => normalizeInfoHash(t?.infoHash) === targetHash) || null;
   }
 
-  /**
-   * Vincula extensión BEP-10 (nanflix_xno_wire), gate PGP+XNO y contabilidad de 16 KB.
-   */
-  function attachWireTracking(torrent) {
-    if (!torrent || typeof torrent.on !== "function" || torrent._ptqviTracked) return;
-    torrent._ptqviTracked = true;
-
-    const getHash = () => normalizeInfoHash(torrent.infoHash);
-    let lastProgressMilestone = -1;
-
-    torrent.on("error", (err) => {
-      const h = getHash();
-      pushMonitorLog("error", "SWARM-ERR", err?.message || String(err), { infoHash: h });
-    });
-
-    torrent.on("metadata", () => {
-      const h = getHash();
-      pushMonitorLog(
-        "info",
-        "METADATA",
-        `Metadatos BEP-9 recibidos para "${torrent.name}" (${((torrent.length || 0) / (1024 * 1024)).toFixed(2)} MB).`,
-        {
-          infoHash: h,
-          name: torrent.name,
-          sizeBytes: torrent.length || 0
-        }
-      );
-    });
-
-    torrent.on("warning", (warn) => {
-      const h = getHash();
-      const msg = warn?.message || String(warn);
-      if (!/tracker\.btorrent\.xyz/i.test(msg)) {
-        pushMonitorLog("warn", "SWARM-WARN", msg, { infoHash: h });
-      }
-    });
-
-    torrent.on("download", () => {
-      const h = getHash();
-      const pct = Math.floor((torrent.progress || 0) * 100);
-      const milestone = Math.floor(pct / 20) * 20;
-      if (milestone > lastProgressMilestone && milestone > 0 && milestone < 100) {
-        lastProgressMilestone = milestone;
-        pushMonitorLog(
-          "info",
-          "DOWNLOAD",
-          `Descarga "${torrent.name || h.slice(0, 12)}": ${pct}% (${(torrent.downloadSpeed / 1024).toFixed(1)} KB/s | Peers: ${torrent.numPeers}).`,
-          { infoHash: h, progress: pct, numPeers: torrent.numPeers }
-        );
-      }
-    });
-
-    torrent.on("done", () => {
-      const h = getHash();
-      pushMonitorLog(
-        "info",
-        "SEEDING",
-        `✔ Descarga completada al 100%. Sembrando "${torrent.name || h.slice(0, 12)}" en disco.`,
-        { infoHash: h, sizeBytes: torrent.length || 0 }
-      );
-    });
-
-    const bindSingleWire = (wire) => {
-      if (!wire || wire._ptqviWireBound) return;
-      wire._ptqviWireBound = true;
-
-      const h = getHash();
-      const resolvePeerId = () => wire.peerId || wire.remoteAddress || "unknown-peer";
-      const peerLabel = String(resolvePeerId()).slice(0, 16);
-      const connectedAt = Date.now();
-      let authorized = false;
-
-      // 1. Estrangular (choke) por defecto: sin handshake BEP-10 (PGP + XNO) no se transfieren piezas
-      if (typeof wire.choke === "function") {
-        wire.choke();
-      }
-
-      // Interceptar peticiones entrantes de bloques mientras el peer no esté verificado
-      const originalOnRequest = typeof wire._onRequest === "function" ? wire._onRequest.bind(wire) : null;
-      if (originalOnRequest) {
-        wire._onRequest = (index, offset, length) => {
-          if (!authorized) {
-            if (typeof wire.choke === "function") wire.choke();
-            return;
-          }
-          return originalOnRequest(index, offset, length);
-        };
-      }
-
-      if (wireManager?.Extension) {
-        try {
-          wire.use(wireManager.Extension);
-        } catch (err) {
-          pushMonitorLog("warn", "BEP10", `No se pudo inyectar extensión BEP-10: ${err.message}`, {
-            infoHash: h
-          });
-        }
-      }
-
-      // 2. Bucle de verificación BEP-10 (PGP + Nano XNO) con ventana de gracia de 8s
-      const authTimer = setInterval(() => {
-        if (wire.destroyed) {
-          clearInterval(authTimer);
-          return;
-        }
-
-        const currentPeerId = resolvePeerId();
-        if (isPeerAuthorizedForTransfer(h, currentPeerId)) {
-          authorized = true;
-          clearInterval(authTimer);
-          if (typeof wire.unchoke === "function") {
-            wire.unchoke();
-          }
-          pushMonitorLog(
-            "info",
-            "WIRE-CONNECT",
-            `✔ Peer verificado (PGP + XNO) ${String(currentPeerId).slice(0, 16)}... habilitado en ${h.slice(0, 12)}...`,
-            { infoHash: h, peerId: currentPeerId, type: wire.type || "webrtc" }
-          );
-          return;
-        }
-
-        // Mantener choked mientras espera credenciales
-        if (typeof wire.choke === "function" && !wire.amChoking) {
-          wire.choke();
-        }
-
-        // Si agota el tiempo de gracia sin PGP + Nano XNO, cerrar túnel (ej. crawlers DHT -BM0001-)
-        if (Date.now() - connectedAt >= BEP10_HANDSHAKE_TIMEOUT_MS) {
-          clearInterval(authTimer);
-          if (shouldLogPeerEvent(h, currentPeerId)) {
-            console.debug(
-              `[PTQVI BEP10-GATE] Túnel cerrado para peer ${peerLabel}... (sin credenciales PGP/XNO en ${BEP10_HANDSHAKE_TIMEOUT_MS}ms).`
-            );
-          }
-          if (typeof wire.destroy === "function") {
-            wire.destroy();
-          }
-        }
-      }, BEP10_RECHECK_INTERVAL_MS);
-      authTimer.unref?.();
-
-      wire.on("upload", (bytes) => {
-        if (!authorized) return;
-        const currentHash = getHash();
-        if (currentHash && bytes > 0 && wireManager?.recordChunkTransfer) {
-          wireManager.recordChunkTransfer(currentHash, resolvePeerId(), "upload", bytes);
-        }
-      });
-
-      wire.on("download", (bytes) => {
-        if (!authorized) return;
-        const currentHash = getHash();
-        if (currentHash && bytes > 0 && wireManager?.recordChunkTransfer) {
-          wireManager.recordChunkTransfer(currentHash, resolvePeerId(), "download", bytes);
-        }
-      });
-
-      wire.once("close", () => {
-        clearInterval(authTimer);
-        wire._ptqviWireBound = false;
-        const currentPeerId = resolvePeerId();
-        // Solo registrar desconexión en la UI si el peer estaba verificado o cumple cooldown
-        if (authorized) {
-          pushMonitorLog(
-            "debug",
-            "WIRE-CLOSE",
-            `Peer verificado ${peerLabel}... desconectado de ${getHash().slice(0, 12)}...`,
-            { infoHash: getHash(), peerId: currentPeerId }
-          );
-        }
-      });
-    };
-
-    if (Array.isArray(torrent.wires)) {
-      torrent.wires.forEach(bindSingleWire);
-    }
-    torrent.on("wire", bindSingleWire);
-  }
-
-  /**
-   * Registra políticas económicas, persiste en seeding-registry.json y vincula BEP-10.
-   */
   function finalizeAndPersist(torrent, metadata) {
     attachWireTracking(torrent);
 

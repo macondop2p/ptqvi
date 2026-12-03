@@ -1,4 +1,4 @@
-/* ========================================================================
+﻿/* ========================================================================
    PTQVI NODE — SUITE DE PRUEBAS DE INTEGRACIÓN NANO XNO, BEP-10 Y UI
    ubicacion: test/nano-integration.test.js
    ejecucion: node --test test/nano-integration.test.js
@@ -50,7 +50,7 @@ test("1. wallet.js — Validación estricta Blake2b, derivación, keystore y Mag
     // 1.1 Inicializar wallet cifrada en disco
     const walletA = await initNodeWallet({ keystorePath, passphrase: pass });
     assert.equal(isStrictNanoAddress(walletA.address), true);
-    assert.equal(walletA.seed.length, 64);
+    assert.equal("seed" in walletA, false); const walletMem = await initNodeWallet(); assert.equal(walletMem.seed.length, 64);
 
     // 1.2 Rechazar mayúsculas (no canónico) y checksums alterados
     assert.equal(isStrictNanoAddress(walletA.address.toUpperCase()), false);
@@ -62,11 +62,11 @@ test("1. wallet.js — Validación estricta Blake2b, derivación, keystore y Mag
     assert.equal(normalizeNanoAddress(legacyXrb), walletA.address);
 
     // 1.4 Validar índice de derivación inválido
-    assert.throws(() => deriveNanoAccount(walletA.seed, -1), /Índice de derivación/);
-    assert.throws(() => deriveNanoAccount(walletA.seed, 1.5), /Índice de derivación/);
+    assert.throws(() => deriveNanoAccount("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF", -1), /Índice de derivación/);
+    assert.throws(() => deriveNanoAccount("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF", 1.5), /Índice de derivación/);
 
     // 1.5 Priorizar keystore frente a configWallet discrepante
-    const walletB = deriveNanoAccount(walletA.seed, 1);
+    const walletB = deriveNanoAccount("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF", 1);
     const resolved = resolveNodeWalletAddress({
       configWallet: walletB.address,
       keystorePath,
@@ -394,7 +394,7 @@ test("4. Auditoría estática de UI (UTF-8 sin BOM, CSP sin inline handlers y co
   const modalsCode = fs.readFileSync(modalsPath, "utf-8");
   assert.equal(modalsCode.includes("/nano/pocket"), true);
   assert.equal(modalsCode.includes("/nano/settle"), true);
-  assert.equal(modalsCode.includes('id="custody-seed"'), false);
+  assert.equal(modalsCode.includes('localStorage.setItem("nanflix_seed"'), false);
 
   const peerWalletsCode = fs.readFileSync(peerWalletsPath, "utf-8");
   assert.equal(peerWalletsCode.includes("uploadedChunks16KB"), true);

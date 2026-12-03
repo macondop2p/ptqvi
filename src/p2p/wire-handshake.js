@@ -14,6 +14,7 @@ const MAX_SEEN_RECEIPT_HASHES = 2048;
 
 const PGP_FINGERPRINT_REGEX = /^[0-9A-F]{16,40}$/i;
 const INFOHASH_HEX_REGEX = /^[0-9a-f]{40}$/i;
+const PEER_ID_HEX_REGEX = /^[0-9a-f]{40}$/i;
 const NANO_TX_HASH_REGEX = /^[0-9A-F]{64}$/i;
 
 export const TRUST_STATES = Object.freeze({
@@ -54,13 +55,61 @@ export function normalizePgpFingerprint(raw) {
   return PGP_FINGERPRINT_REGEX.test(clean) ? clean : "";
 }
 
+/**
+ * Normaliza cualquier peerId (Buffer/Uint8Array de 20B, string 40-hex o string ASCII de 20B)
+ * a formato canónico de 40 caracteres hexadecimales en minúsculas.
+ */
 export function peerIdToHex(peerId) {
   if (!peerId) return "";
-  if (typeof peerId === "string") return peerId.trim();
   if (Buffer.isBuffer(peerId) || peerId instanceof Uint8Array) {
-    return Buffer.from(peerId).toString("hex");
+    return Buffer.from(peerId).toString("hex").toLowerCase();
   }
-  return String(peerId).trim();
+  if (typeof peerId === "string") {
+    const clean = peerId.trim();
+    if (!clean) return "";
+    if (PEER_ID_HEX_REGEX.test(clean)) return clean.toLowerCase();
+    if (clean.length === 20) {
+      return Buffer.from(clean, "utf-8").toString("hex").toLowerCase();
+    }
+    return clean.toLowerCase();
+  }
+  return String(peerId).trim().toLowerCase();
+}
+
+/**
+ * Resuelve de forma determinista el identificador de un objeto `wire` de WebTorrent
+ * y registra cualquier alias provisional (IP / fallback) para migrarlo al llegar el handshake.
+ */
+export function resolveWirePeerId(wire, fallbackId = "") {
+  if (!wire) return peerIdToHex(fallbackId);
+
+  if (!wire._ptqviAliases) {
+    wire._ptqviAliases = new Set();
+  }
+
+  const canonical = peerIdToHex(wire.peerId || wire._ptqviCanonicalPeerId || "");
+  const remoteFallback = wire.remoteAddress
+    ? `${String(wire.remoteAddress).trim().toLowerCase()}:${wire.remotePort || 0}`
+    : "";
+  const cleanFallback = peerIdToHex(fallbackId);
+
+  if (canonical) {
+    wire._ptqviCanonicalPeerId = canonical;
+    if (remoteFallback && remoteFallback !== canonical) {
+      wire._ptqviAliases.add(remoteFallback);
+    }
+    if (cleanFallback && cleanFallback !== canonical) {
+      wire._ptqviAliases.add(cleanFallback);
+    }
+    return canonical;
+  }
+
+  const provisional = remoteFallback || cleanFallback || wire._ptqviFallbackId || "";
+  if (provisional) {
+    wire._ptqviFallbackId = provisional;
+    wire._ptqviAliases.add(provisional);
+  }
+  return provisional;
 }
 
 function decodeJsonBuffer(buf) {
@@ -135,7 +184,7 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
   }
 
   /**
-   * Fusiona un registro provisional (ej. por IP) hacia el peerId hex definitivo tras handshake.
+   * Fusiona un registro provisional (ej. IP:puerto) hacia el peerId hex definitivo tras handshake.
    */
   function aliasPeerRecord(infoHash, oldPeerId, newPeerId) {
     const hash = normalizeInfoHashHex(infoHash);
@@ -161,6 +210,27 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
       targetRec.pgpClaimed = true;
     }
     peersMap.delete(oldId);
+  }
+
+  /**
+   * Sincroniza todos los alias acumulados en un objeto `wire` hacia su peerId canónico.
+   */
+  function syncWireAliases(infoHash, wire) {
+    const hash = normalizeInfoHashHex(infoHash);
+    if (!hash || !wire) return "";
+
+    const canonical = resolveWirePeerId(wire);
+    if (!canonical || !wire._ptqviAliases || wire._ptqviAliases.size === 0) {
+      return canonical;
+    }
+
+    for (const oldAlias of Array.from(wire._ptqviAliases)) {
+      if (oldAlias && oldAlias !== canonical) {
+        aliasPeerRecord(hash, oldAlias, canonical);
+        wire._ptqviAliases.delete(oldAlias);
+      }
+    }
+    return canonical;
   }
 
   function flushPendingMitaCredits(infoHash, record) {
@@ -301,7 +371,7 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
   function PtqviNanoWireExtension(wire) {
     this.wire = wire;
     this._infoHash = normalizeInfoHashHex(wire?.torrent?.infoHash);
-    this._provisionalPeerId = peerIdToHex(wire?.peerId || wire?.remoteAddress || "");
+    resolveWirePeerId(wire);
 
     const extPayload = this.onHandshakeExtend();
     if (wire.extendedHandshake) {
@@ -340,7 +410,11 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
   };
 
   PtqviNanoWireExtension.prototype._resolvePeerId = function () {
-    return peerIdToHex(this.wire?.peerId || this._peerId || this.wire?.remoteAddress || "");
+    const hash = this._resolveHash();
+    if (hash) {
+      return syncWireAliases(hash, this.wire);
+    }
+    return resolveWirePeerId(this.wire);
   };
 
   PtqviNanoWireExtension.prototype._announceIdentity = function () {
@@ -374,11 +448,12 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
     }
 
     const hexId = peerIdToHex(peerId);
-    if (hexId) {
-      this._peerId = hexId;
-      if (this._provisionalPeerId && this._provisionalPeerId !== hexId && this._resolveHash()) {
-        aliasPeerRecord(this._resolveHash(), this._provisionalPeerId, hexId);
-        this._provisionalPeerId = hexId;
+    if (hexId && this.wire) {
+      this.wire._ptqviCanonicalPeerId = hexId;
+      const hash = this._resolveHash();
+      if (hash) {
+        syncWireAliases(hash, this.wire);
+        ensurePeerRecord(hash, hexId);
       }
     }
   };
@@ -440,6 +515,8 @@ export function createPtqviWireManager({ getNodeIdentity, resolvePeerTrust } = {
     Extension: PtqviNanoWireExtension,
     events,
     swarmRegistry,
+    aliasPeerRecord,
+    syncWireAliases,
     updatePeerIdentity,
     recordChunkTransfer,
     markPeerDisconnected,

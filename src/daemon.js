@@ -222,6 +222,7 @@ export async function startPtqviDaemon(overrides = {}) {
       dataDir: paths.absData,
       wireManager,
       paymentEngine,
+      trustVerifier,
       config
     });
 

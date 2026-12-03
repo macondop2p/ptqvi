@@ -3,10 +3,14 @@
    ubicacion: src/api/routes-governance.js
    ======================================================================== */
 
+import path from "node:path";
 import { HttpError, sendJson, readJsonBody } from "./http-utils.js";
+import { saveEncryptedKeystore } from "../nano/recep-envios.js";
+import { deriveNanoAccount } from "../nano/wallet.js";
 
 const RPC_HEALTH_CACHE_TTL_MS = 2000;
 const RAW_PER_DECI_CHK = 10000000000000000000n; // 10^19 raw = 0.1 CHK (10^-11 XNO)
+const NANO_SEED_HEX_REGEX = /^[0-9A-F]{64}$/;
 
 function withTimeout(promise, ms, label = "RPC timeout") {
   let timerId = null;
@@ -109,6 +113,7 @@ export function createGovernanceRoutesHandler({
       const nodeWallet = nanoBridge?.getActiveWalletAddress
         ? nanoBridge.getActiveWalletAddress()
         : "";
+      const hasNodeSeed = Boolean(nanoBridge?.hasNodeSeed?.());
 
       const nanoHealth = await queryNanoHealth(nodeWallet);
       const rawPerChunk16KB = String(
@@ -127,7 +132,8 @@ export function createGovernanceRoutesHandler({
         stoneNanoRpc: Boolean(nanoHealth.connected),
         stonePgp: Boolean(trustStats.adminFingerprint),
         flameBlueRouting: Boolean(trackerStats.running && swarmStats.running),
-        flameYellowAllies: Number(swarmStats.totalPeers || 0) > 0
+        flameYellowAllies: Number(swarmStats.totalPeers || 0) > 0,
+        hasNodeSeed
       };
 
       sendJson(res, 200, {
@@ -148,6 +154,7 @@ export function createGovernanceRoutesHandler({
         },
         nano: {
           walletAddress: nodeWallet,
+          hasNodeSeed,
           rawPerChunk16KB,
           seederShareLicensed,
           seederShareFree,
@@ -178,6 +185,51 @@ export function createGovernanceRoutesHandler({
   }
 
   async function handleAdminGovernanceRoutes(req, res, pathname) {
+    if (req.method === "POST" && pathname === "/api/nano/wallet/init") {
+      const body = await readJsonBody(req);
+      const cleanSeed = String(body.seed || "").trim().toUpperCase();
+      const cleanPass = String(body.passphrase || "");
+
+      if (!NANO_SEED_HEX_REGEX.test(cleanSeed)) {
+        throw new HttpError(
+          400,
+          "La semilla o clave privada Nano debe tener exactamente 64 caracteres hexadecimales."
+        );
+      }
+      if (cleanPass.trim().length < 8) {
+        throw new HttpError(400, "La contraseña del keystore debe tener al menos 8 caracteres visibles.");
+      }
+
+      const targetKeystorePath =
+        nanoBridge?.keystorePath ||
+        path.resolve(config?.storage?.dataDir || "./data", "nano-keystore.json");
+      const accountIndex = Number.isInteger(config?.nano?.accountIndex) ? config.nano.accountIndex : 0;
+
+      try {
+        saveEncryptedKeystore(targetKeystorePath, cleanSeed, cleanPass);
+        process.env.PTQVI_KEYSTORE_PASS = cleanPass;
+        if (typeof nanoBridge?.setKeystorePassphrase === "function") {
+          nanoBridge.setKeystorePassphrase(cleanPass);
+        }
+
+        const { address } = deriveNanoAccount(cleanSeed, accountIndex);
+        cachedNanoHealthAt = 0;
+
+        if (typeof nanoBridge?.sweepReceivableBlocks === "function") {
+          nanoBridge.sweepReceivableBlocks().catch(() => {});
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          address,
+          hasNodeSeed: true
+        });
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+      return true;
+    }
+
     if (req.method === "POST" && pathname === "/api/nano/settle") {
       const txs = paymentEngine?.settlePendingChunks
         ? await paymentEngine.settlePendingChunks()

@@ -4,6 +4,7 @@
    ======================================================================== */
 
 const NANO_ADDRESS_REGEX = /^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/i;
+const NANO_SEED_HEX_REGEX = /^[0-9a-f]{64}$/i;
 const PGP_FINGERPRINT_REGEX = /^[a-f0-9]{40}$/i;
 
 class NanflixModals extends HTMLElement {
@@ -27,7 +28,7 @@ class NanflixModals extends HTMLElement {
         aria-labelledby="modal-wallet-title"
         aria-hidden="true"
         class="fixed inset-0 bg-slate-950/90 hidden items-center justify-center p-4 z-50">
-        <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl">
+        <div class="bg-slate-900 border border-slate-700/80 rounded-lg p-4 w-full max-w-md text-xs shadow-2xl max-h-[90vh] overflow-y-auto">
           <h2 id="modal-wallet-title" class="text-sm font-bold text-cyan-400 border-b border-slate-800 pb-2 mb-3 flex items-center justify-between">
             <span>🔑 Billetera y Nodo Nano (XNO)</span>
             <span id="wallet-rpc-badge" class="text-slate-400 font-normal">RPC: verificando...</span>
@@ -55,20 +56,83 @@ class NanflixModals extends HTMLElement {
           <div class="mb-3 bg-slate-950 border border-slate-800 rounded p-2.5 flex items-center justify-between">
             <div>
               <span class="block text-slate-400">Saldo Confirmado en Nodo:</span>
-              <span id="wallet-modal-balance" class="text-sm font-bold text-emerald-400 font-mono">0.000000 XNO</span>
+              <span id="wallet-modal-balance" class="text-sm font-bold text-emerald-400 font-mono">0.00000000000 XNO</span>
             </div>
-            <span class="text-[11px] text-slate-500 font-mono">Custodia AES-256-GCM en disco</span>
+            <span id="wallet-custody-mode" class="text-[11px] text-slate-400 font-mono">Custodia AES-256-GCM</span>
           </div>
 
-          <div class="border-t border-slate-800 pt-2 mb-3">
-            <label for="nano-api-key" class="block text-slate-400 mb-1">Token de Administración PTQVI (X-PTQVI-Token):</label>
-            <input
-              type="password"
-              id="nano-api-key"
-              autocomplete="off"
-              placeholder="Token requerido para operaciones de escritura..."
-              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-amber-300 font-mono"
-            />
+          <!-- Bloque 1: Token HTTP de Administración PTQVI -->
+          <div class="border-t border-slate-800 pt-2.5 mb-3">
+            <label for="nano-api-key" class="block text-slate-400 mb-1">Token de Administración HTTP (X-PTQVI-Token):</label>
+            <div class="flex gap-2">
+              <input
+                type="password"
+                id="nano-api-key"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Token requerido para operaciones de escritura..."
+                class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-amber-300 font-mono"
+              />
+              <button
+                type="button"
+                data-toggle-input="nano-api-key"
+                aria-label="Mostrar u ocultar token"
+                class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/80 px-2.5 py-1 rounded shrink-0">
+                👁️
+              </button>
+            </div>
+          </div>
+
+          <!-- Bloque 2: Bóveda Criptográfica Nano (Semilla + Contraseña Keystore) -->
+          <div class="border-t border-slate-800 pt-2.5 mb-3 space-y-2">
+            <div class="text-slate-300 font-semibold">🔐 Activar / Actualizar Bóveda Firmante (Keystore en Disco)</div>
+
+            <div>
+              <label for="custody-seed" class="block text-slate-400 mb-1">
+                Semilla o Clave Privada Nano (64 caracteres hex):
+              </label>
+              <div class="flex gap-2">
+                <input
+                  type="password"
+                  id="custody-seed"
+                  maxlength="64"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                  placeholder="Dejar vacío para conservar la semilla actual del nodo..."
+                  class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-cyan-300 font-mono uppercase"
+                />
+                <button
+                  type="button"
+                  data-toggle-input="custody-seed"
+                  aria-label="Mostrar u ocultar semilla"
+                  class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/80 px-2.5 py-1 rounded shrink-0">
+                  👁️
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label for="custody-passphrase" class="block text-slate-400 mb-1">
+                Contraseña del Keystore (mínimo 8 caracteres — cifrado AES-256-GCM):
+              </label>
+              <div class="flex gap-2">
+                <input
+                  type="password"
+                  id="custody-passphrase"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                  placeholder="Clave para cifrar y desbloquear nano-keystore.json..."
+                  class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-emerald-300 font-mono"
+                />
+                <button
+                  type="button"
+                  data-toggle-input="custody-passphrase"
+                  aria-label="Mostrar u ocultar contraseña"
+                  class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/80 px-2.5 py-1 rounded shrink-0">
+                  👁️
+                </button>
+              </div>
+            </div>
           </div>
 
           <div class="flex gap-2 mb-2">
@@ -91,7 +155,7 @@ class NanflixModals extends HTMLElement {
               type="button"
               id="btn-guardar-wallet"
               class="bg-cyan-950/80 hover:bg-slate-800 border border-slate-700/80 text-cyan-400 font-bold px-3 py-2 rounded w-full transition-colors">
-              💾 Guardar Token Admin
+              💾 Guardar Credenciales
             </button>
             <button
               type="button"
@@ -187,7 +251,7 @@ class NanflixModals extends HTMLElement {
 
           <div class="mb-3">
             <label for="input-seed-creator-wallet" class="block text-slate-400 mb-1">
-              Wallet del Creador (60% XNO — dejar vacío si es obra libre 90% Cabina):
+              Wallet del Creador (50% XNO — dejar vacío si es obra libre 90% Cabina):
             </label>
             <input
               type="text"
@@ -340,11 +404,25 @@ class NanflixModals extends HTMLElement {
     if (magnetOut) magnetOut.value = "";
   }
 
+  _clearSensitiveWalletInputs() {
+    const seedInput = this.querySelector("#custody-seed");
+    const passInput = this.querySelector("#custody-passphrase");
+    if (seedInput) {
+      seedInput.value = "";
+      seedInput.type = "password";
+    }
+    if (passInput) {
+      passInput.value = "";
+      passInput.type = "password";
+    }
+  }
+
   _syncWalletModalFields() {
     const addrInput = this.querySelector("#custody-address");
     const tokenInput = this.querySelector("#nano-api-key");
     const balanceEl = this.querySelector("#wallet-modal-balance");
     const rpcBadge = this.querySelector("#wallet-rpc-badge");
+    const modeBadge = this.querySelector("#wallet-custody-mode");
 
     if (addrInput) {
       addrInput.value = window.appState?.myWallet || "nano_sin_configurar";
@@ -355,7 +433,7 @@ class NanflixModals extends HTMLElement {
     }
     if (balanceEl) {
       const bal = Number(window.appState?.saldoWallet || 0);
-      balanceEl.textContent = `${bal.toFixed(10)} XNO`;
+      balanceEl.textContent = `${bal.toFixed(11)} XNO`;
     }
     if (rpcBadge) {
       const rpcOk = Boolean(window.appState?.tulpa?.stoneNanoRpc);
@@ -363,6 +441,13 @@ class NanflixModals extends HTMLElement {
       rpcBadge.className = rpcOk
         ? "text-emerald-400 font-normal"
         : "text-amber-400 font-normal";
+    }
+    if (modeBadge && typeof window.appState?.tulpa?.hasNodeSeed === "boolean") {
+      const canSign = window.appState.tulpa.hasNodeSeed;
+      modeBadge.textContent = canSign ? "● Modo Firmante Activo" : "○ Modo Watch-Only";
+      modeBadge.className = canSign
+        ? "text-[11px] text-emerald-400 font-mono"
+        : "text-[11px] text-amber-400 font-mono";
     }
   }
 
@@ -377,6 +462,7 @@ class NanflixModals extends HTMLElement {
       el.setAttribute("aria-hidden", "false");
 
       if (modalId === "modal-wallet") {
+        this._clearSensitiveWalletInputs();
         this._syncWalletModalFields();
       } else if (modalId === "modal-crear") {
         this._resetCreateModalFields();
@@ -389,6 +475,11 @@ class NanflixModals extends HTMLElement {
     window.cerrarModal = (modalId) => {
       const el = document.getElementById(modalId);
       if (!el) return;
+
+      if (modalId === "modal-wallet") {
+        this._clearSensitiveWalletInputs();
+      }
+
       el.classList.add("hidden");
       el.classList.remove("flex");
       el.setAttribute("aria-hidden", "true");
@@ -407,6 +498,15 @@ class NanflixModals extends HTMLElement {
       });
     });
 
+    this.querySelectorAll("[data-toggle-input]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetId = btn.getAttribute("data-toggle-input");
+        const input = targetId ? this.querySelector(`#${targetId}`) : null;
+        if (!input) return;
+        input.type = input.type === "password" ? "text" : "password";
+      });
+    });
+
     this._onDocumentKeydown = (e) => {
       if (e.key !== "Escape") return;
       this.querySelectorAll('[role="dialog"]:not(.hidden)').forEach((openModal) => {
@@ -417,7 +517,7 @@ class NanflixModals extends HTMLElement {
   }
 
   _bindEvents() {
-    // 1. Wallet Nano: Copiar dirección, Pocket, Settle y Token Admin
+    // 1. Wallet Nano: Copiar dirección, Pocket, Settle, Token Admin y Bóveda Keystore
     this.querySelector("#btn-copiar-wallet")?.addEventListener("click", async () => {
       const addr = this.querySelector("#custody-address")?.value.trim() || "";
       if (!addr || !NANO_ADDRESS_REGEX.test(addr)) return;
@@ -483,8 +583,31 @@ class NanflixModals extends HTMLElement {
       }
     });
 
-    this.querySelector("#btn-guardar-wallet")?.addEventListener("click", async () => {
+    this.querySelector("#btn-guardar-wallet")?.addEventListener("click", async (e) => {
+      if (this._submitting) return;
+
       const tokenVal = this.querySelector("#nano-api-key")?.value.trim() || "";
+      const seedVal = this.querySelector("#custody-seed")?.value.trim().toUpperCase() || "";
+      const passVal = this.querySelector("#custody-passphrase")?.value || "";
+
+      // Validar campos de bóveda solo si el usuario ingresó semilla o contraseña
+      if (seedVal || passVal) {
+        if (!NANO_SEED_HEX_REGEX.test(seedVal)) {
+          window.registrarHandshakeLog?.(
+            "⚠️ La semilla o clave privada Nano debe tener exactamente 64 caracteres hexadecimales.",
+            "error"
+          );
+          return;
+        }
+        if (passVal.trim().length < 8) {
+          window.registrarHandshakeLog?.(
+            "⚠️ La contraseña del keystore debe tener al menos 8 caracteres visibles.",
+            "error"
+          );
+          return;
+        }
+      }
+
       if (tokenVal) {
         localStorage.setItem("ptqvi_admin_token", tokenVal);
       } else {
@@ -494,9 +617,35 @@ class NanflixModals extends HTMLElement {
         window.appState.adminToken = tokenVal;
       }
 
-      window.registrarHandshakeLog?.("✅ Token de administración PTQVI actualizado.", "exito");
-      window.cerrarModal("modal-wallet");
-      await window.sincronizarConDemonioPtqvi?.();
+      const btn = e.currentTarget;
+      this._submitting = true;
+      btn.disabled = true;
+      btn.textContent = "⏳ Guardando...";
+
+      try {
+        if (seedVal) {
+          const res = await window.ptqviApiRequest("/nano/wallet/init", {
+            method: "POST",
+            body: { seed: seedVal, passphrase: passVal }
+          });
+          this._clearSensitiveWalletInputs();
+          window.registrarHandshakeLog?.(
+            `🔐 Bóveda Nano activada en disco (${res.address || "nano_..."}).`,
+            "exito"
+          );
+        } else {
+          window.registrarHandshakeLog?.("✅ Token de administración PTQVI actualizado.", "exito");
+        }
+
+        window.cerrarModal("modal-wallet");
+        await window.sincronizarConDemonioPtqvi?.();
+      } catch (err) {
+        window.registrarHandshakeLog?.(`❌ Error guardando credenciales: ${err.message}`, "error");
+      } finally {
+        this._submitting = false;
+        btn.disabled = false;
+        btn.textContent = "💾 Guardar Credenciales";
+      }
     });
 
     this.querySelector("#btn-cerrar-wallet")?.addEventListener("click", () => {

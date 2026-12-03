@@ -134,7 +134,7 @@ export function createPtqviTrustVerifier({
   loadStore();
 
   /* ----------------------------------------------------------------------
-     1. GESTIÓN DE LLAVES PÚBLICAS Y CONSULTA DE ESTADO
+     1. GESTIÓN DE LLAVES PÚBLICAS, REVOCACIÓN Y CONSULTA DE ESTADO
      ---------------------------------------------------------------------- */
 
   async function registerPublicKey(armoredKey, { alias = "" } = {}) {
@@ -149,7 +149,7 @@ export function createPtqviTrustVerifier({
       throw new Error("No se pudo extraer una huella PGP válida (40 hex) de la clave proporcionada.");
     }
 
-    // Verificar que la llave no esté expirada ni revocada
+    // Verificar que la llave no esté expirada ni revocada en su propia estructura OpenPGP
     await parsedKey.verifyPrimaryKey();
 
     const userIds = parsedKey.getUserIDs();
@@ -170,12 +170,63 @@ export function createPtqviTrustVerifier({
       endorsements: Array.isArray(existing?.endorsements) ? existing.endorsements : [],
       guildId: existing?.guildId || null,
       mita: existing?.mita || null,
+      banned: fp === pinnedAdminFp ? false : Boolean(existing?.banned),
+      ...(existing?.banReason ? { banReason: existing.banReason } : {}),
+      ...(existing?.bannedBy ? { bannedBy: existing.bannedBy } : {}),
+      ...(existing?.bannedAt ? { bannedAt: existing.bannedAt } : {}),
       registeredAt: existing?.registeredAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
 
     saveStore();
     return { ...store.identities[fp] };
+  }
+
+  function revokeFingerprint(
+    rawFingerprint,
+    { reason = "REVOKED_BY_ADMIN", issuedBy = pinnedAdminFp } = {}
+  ) {
+    const fp = normalizePgpFingerprint(rawFingerprint);
+    if (!fp || fp.length !== 40) {
+      throw new Error("Huella PGP inválida para revocar (se requieren 40 hex).");
+    }
+    if (fp === pinnedAdminFp) {
+      throw new Error("No se puede revocar la huella maestra del administrador.");
+    }
+
+    const existing = store.identities[fp] || {
+      fingerprint: fp,
+      keyId: fp.slice(-16),
+      alias: `REVOCADO_${fp.slice(-6)}`,
+      publicKeyArmored: "",
+      trustState: TRUST_STATES.ALLY,
+      endorsements: [],
+      guildId: null,
+      mita: null,
+      registeredAt: new Date().toISOString()
+    };
+
+    existing.banned = true;
+    existing.banReason = String(reason || "REVOKED_BY_ADMIN").trim();
+    existing.bannedBy = normalizePgpFingerprint(issuedBy) || pinnedAdminFp;
+    existing.bannedAt = new Date().toISOString();
+    existing.updatedAt = new Date().toISOString();
+
+    store.identities[fp] = existing;
+    saveStore();
+
+    events.emit("identity:revoked", {
+      fingerprint: fp,
+      reason: existing.banReason,
+      bannedBy: existing.bannedBy
+    });
+    return { ...existing };
+  }
+
+  function isFingerprintBanned(rawFingerprint) {
+    const fp = normalizePgpFingerprint(rawFingerprint);
+    if (!fp || fp === pinnedAdminFp) return false;
+    return Boolean(store.identities[fp]?.banned);
   }
 
   /**
@@ -192,6 +243,7 @@ export function createPtqviTrustVerifier({
         alias: store.identities[fp]?.alias || "macondo-claves",
         trustState: TRUST_STATES.MINGUERO,
         isAdmin: true,
+        banned: false,
         mitaRemainingChunks: 0,
         mitaRequiredChunks: 0,
         mitaCompletedChunks: 0
@@ -204,6 +256,7 @@ export function createPtqviTrustVerifier({
         fingerprint: fp,
         trustState: TRUST_STATES.ALLY,
         isAdmin: false,
+        banned: false,
         mitaRemainingChunks: 0,
         mitaRequiredChunks: 0,
         mitaCompletedChunks: 0
@@ -221,6 +274,8 @@ export function createPtqviTrustVerifier({
       trustState: record.trustState,
       guildId: record.guildId,
       isAdmin: false,
+      banned: Boolean(record.banned),
+      banReason: record.banReason || null,
       mitaRemainingChunks: remaining,
       mitaRequiredChunks: required,
       mitaCompletedChunks: completed
@@ -301,6 +356,10 @@ export function createPtqviTrustVerifier({
       throw new Error("No se pudo resolver la huella digital de la clave firmante.");
     }
 
+    if (isFingerprintBanned(signerFp)) {
+      throw new Error(`La clave firmante (${signerFp}) se encuentra revocada en este nodo.`);
+    }
+
     if (Array.isArray(allowedSignerFingerprints) && allowedSignerFingerprints.length > 0) {
       const normalizedAllowed = allowedSignerFingerprints
         .map(normalizePgpFingerprint)
@@ -324,6 +383,18 @@ export function createPtqviTrustVerifier({
   async function verifyAdminCatalogManifest(armoredCatalogPgp) {
     const result = await verifyCleartextSignature(armoredCatalogPgp, [pinnedAdminFp]);
     const parsed = JSON.parse(result.text);
+
+    if (Array.isArray(parsed.revokedFingerprints)) {
+      for (const entry of parsed.revokedFingerprints) {
+        const fp = typeof entry === "string" ? entry : entry?.pgpFingerprint;
+        if (fp) {
+          revokeFingerprint(fp, {
+            reason: entry?.reason || "CATALOG_REVOCATION",
+            issuedBy: pinnedAdminFp
+          });
+        }
+      }
+    }
 
     if (Array.isArray(parsed.mitaSentences)) {
       for (const sentence of parsed.mitaSentences) {
@@ -365,6 +436,8 @@ export function createPtqviTrustVerifier({
     };
 
     for (const fp of normalizedFounders) {
+      if (isFingerprintBanned(fp)) continue;
+
       if (!store.identities[fp]) {
         store.identities[fp] = {
           fingerprint: fp,
@@ -375,6 +448,7 @@ export function createPtqviTrustVerifier({
           endorsements: [pinnedAdminFp],
           guildId: cleanId,
           mita: null,
+          banned: false,
           registeredAt: new Date().toISOString()
         };
       } else if (store.identities[fp].trustState !== TRUST_STATES.MITA) {
@@ -407,8 +481,14 @@ export function createPtqviTrustVerifier({
     if (candidateFp === endorserFp) {
       throw new Error("Un nodo no puede auto-avalarse como Minguero.");
     }
+    if (isFingerprintBanned(candidateFp)) {
+      throw new Error("La huella del candidato se encuentra revocada y no puede ser avalada.");
+    }
 
     const endorserTrust = resolvePeerTrust(endorserFp);
+    if (endorserTrust?.banned) {
+      throw new Error(`El avalador (${endorserFp}) tiene su clave revocada.`);
+    }
     if (!endorserTrust?.isAdmin && endorserTrust?.trustState !== TRUST_STATES.MINGUERO) {
       throw new Error(`El avalador (${endorserFp}) no tiene rango TRUST_MINGUERO.`);
     }
@@ -435,6 +515,7 @@ export function createPtqviTrustVerifier({
         endorsements: [],
         guildId: null,
         mita: null,
+        banned: false,
         registeredAt: new Date().toISOString()
       };
     }
@@ -493,6 +574,9 @@ export function createPtqviTrustVerifier({
     }
 
     const issuerTrust = resolvePeerTrust(issuerFp);
+    if (issuerTrust?.banned) {
+      throw new Error("Una identidad revocada no puede emitir sentencias de La Mita.");
+    }
     if (!issuerTrust?.isAdmin && issuerTrust?.trustState !== TRUST_STATES.MINGUERO) {
       throw new Error(
         "Solo el Administrador o un nodo TRUST_MINGUERO puede emitir una sentencia de La Mita."
@@ -506,6 +590,7 @@ export function createPtqviTrustVerifier({
       publicKeyArmored: "",
       endorsements: [],
       guildId: null,
+      banned: false,
       registeredAt: new Date().toISOString()
     };
 
@@ -616,9 +701,10 @@ export function createPtqviTrustVerifier({
     return {
       adminFingerprint: pinnedAdminFp,
       totalIdentities: all.length,
-      minguerosCount: all.filter((i) => i.trustState === TRUST_STATES.MINGUERO).length,
-      alliesCount: all.filter((i) => i.trustState === TRUST_STATES.ALLY).length,
-      activeMitasCount: all.filter((i) => i.trustState === TRUST_STATES.MITA).length,
+      minguerosCount: all.filter((i) => !i.banned && i.trustState === TRUST_STATES.MINGUERO).length,
+      alliesCount: all.filter((i) => !i.banned && i.trustState === TRUST_STATES.ALLY).length,
+      activeMitasCount: all.filter((i) => !i.banned && i.trustState === TRUST_STATES.MITA).length,
+      bannedCount: all.filter((i) => Boolean(i.banned)).length,
       completedMitasTotal: store.completedMitas.length,
       guilds: Object.values(store.guilds)
     };
@@ -633,6 +719,8 @@ export function createPtqviTrustVerifier({
   return {
     events,
     registerPublicKey,
+    revokeFingerprint,
+    isFingerprintBanned,
     resolvePeerTrust,
     verifyCleartextSignature,
     verifyAdminCatalogManifest,
