@@ -66,6 +66,7 @@ export function startPtqviHttpServer({
   const { handlePublicGovernanceRoutes, handleAdminGovernanceRoutes } =
     createGovernanceRoutesHandler({
       config,
+      paths,
       startTimeMs,
       tracker,
       seederEngine,
@@ -80,7 +81,6 @@ export function startPtqviHttpServer({
       applyCorsHeaders(req, res);
 
       if (req.method === "OPTIONS") {
-        // Garantizar que el navegador autorice X-PTQVI-Token en peticiones cross-origin (puerto 80 -> 9000)
         const existingAllowHeaders = String(res.getHeader("Access-Control-Allow-Headers") || "");
         if (!existingAllowHeaders.toLowerCase().includes("x-ptqvi-token")) {
           res.setHeader(
@@ -148,7 +148,6 @@ export function startPtqviHttpServer({
     }
   });
 
-  // Permite subidas multimedia grandes sin cortar el stream, manteniendo límite en cabeceras
   server.requestTimeout = 0;
   server.headersTimeout = 30000;
   server.keepAliveTimeout = 15000;

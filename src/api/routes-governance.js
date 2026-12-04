@@ -3,14 +3,16 @@
    ubicacion: src/api/routes-governance.js
    ======================================================================== */
 
+import fs from "node:fs";
 import path from "node:path";
 import { HttpError, sendJson, readJsonBody } from "./http-utils.js";
-import { saveEncryptedKeystore } from "../nano/recep-envios.js";
+import { loadNodeSeed, saveEncryptedKeystore } from "../nano/recep-envios.js";
 import { deriveNanoAccount } from "../nano/wallet.js";
 
-const RPC_HEALTH_CACHE_TTL_MS = 2000;
+const RPC_HEALTH_CACHE_TTL_MS = 15000;
 const RAW_PER_DECI_CHK = 10000000000000000000n; // 10^19 raw = 0.1 CHK (10^-11 XNO)
 const NANO_SEED_HEX_REGEX = /^[0-9A-F]{64}$/;
+const HTTP_URL_REGEX = /^https?:\/\/.+/i;
 
 function withTimeout(promise, ms, label = "RPC timeout") {
   let timerId = null;
@@ -34,8 +36,28 @@ function rawToExactXnoNumber(rawString) {
   }
 }
 
+function persistNanoConfigPatch(configFilePath, nanoPatch) {
+  if (!configFilePath) return;
+  try {
+    let current = {};
+    if (fs.existsSync(configFilePath)) {
+      const raw = fs.readFileSync(configFilePath, "utf-8").replace(/^\uFEFF/, "");
+      current = JSON.parse(raw);
+    }
+    current.nano = {
+      ...(current.nano && typeof current.nano === "object" ? current.nano : {}),
+      ...nanoPatch
+    };
+    fs.mkdirSync(path.dirname(configFilePath), { recursive: true });
+    fs.writeFileSync(configFilePath, JSON.stringify(current, null, 2), "utf-8");
+  } catch (err) {
+    console.warn(`[PTQVI CONFIG] No se pudo persistir nano config en disco: ${err.message}`);
+  }
+}
+
 export function createGovernanceRoutesHandler({
   config = {},
+  paths = {},
   startTimeMs = Date.now(),
   tracker = null,
   seederEngine = null,
@@ -114,6 +136,7 @@ export function createGovernanceRoutesHandler({
         ? nanoBridge.getActiveWalletAddress()
         : "";
       const hasNodeSeed = Boolean(nanoBridge?.hasNodeSeed?.());
+      const rpcConfig = nanoBridge?.getRpcConfig ? nanoBridge.getRpcConfig() : {};
 
       const nanoHealth = await queryNanoHealth(nodeWallet);
       const rawPerChunk16KB = String(
@@ -133,7 +156,8 @@ export function createGovernanceRoutesHandler({
         stonePgp: Boolean(trustStats.adminFingerprint),
         flameBlueRouting: Boolean(trackerStats.running && swarmStats.running),
         flameYellowAllies: Number(swarmStats.totalPeers || 0) > 0,
-        hasNodeSeed
+        hasNodeSeed,
+        rpcConfig
       };
 
       sendJson(res, 200, {
@@ -155,6 +179,7 @@ export function createGovernanceRoutesHandler({
         nano: {
           walletAddress: nodeWallet,
           hasNodeSeed,
+          rpcConfig,
           rawPerChunk16KB,
           seederShareLicensed,
           seederShareFree,
@@ -185,6 +210,77 @@ export function createGovernanceRoutesHandler({
   }
 
   async function handleAdminGovernanceRoutes(req, res, pathname) {
+    if (req.method === "POST" && pathname === "/api/nano/config") {
+      if (!nanoBridge) throw new HttpError(503, "Puente Nano RPC no inicializado.");
+      const body = await readJsonBody(req);
+
+      const rpcUrl = typeof body.rpcUrl === "string" ? body.rpcUrl.trim() : "";
+      if (rpcUrl && !HTTP_URL_REGEX.test(rpcUrl)) {
+        throw new HttpError(400, "La URL del nodo RPC Nano debe iniciar con http:// o https://.");
+      }
+
+      const nextApiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : undefined;
+      const nextLocalPowOnly =
+        typeof body.localPowOnly === "boolean" ? body.localPowOnly : undefined;
+      const passphrase = typeof body.passphrase === "string" ? body.passphrase : "";
+
+      if (passphrase) {
+        if (passphrase.trim().length < 8) {
+          throw new HttpError(400, "La contraseña del keystore debe tener al menos 8 caracteres visibles.");
+        }
+        const targetKeystorePath =
+          nanoBridge.keystorePath ||
+          path.resolve(paths.absData || config?.storage?.dataDir || "./data", "nano-keystore.json");
+
+        try {
+          loadNodeSeed({ keystorePath: targetKeystorePath, passphrase });
+        } catch (err) {
+          throw new HttpError(400, `No se pudo desbloquear el keystore: ${err.message}`);
+        }
+
+        process.env.PTQVI_KEYSTORE_PASS = passphrase;
+        nanoBridge.setKeystorePassphrase?.(passphrase);
+      }
+
+      const updatedRpc = nanoBridge.setRpcConfig
+        ? nanoBridge.setRpcConfig({
+            ...(rpcUrl ? { rpcUrl } : {}),
+            ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
+            ...(nextLocalPowOnly !== undefined ? { localPowOnly: nextLocalPowOnly } : {})
+          })
+        : {};
+
+      config.nano = {
+        ...(config.nano && typeof config.nano === "object" ? config.nano : {}),
+        ...(rpcUrl ? { rpcUrl } : {}),
+        ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
+        ...(nextLocalPowOnly !== undefined ? { localPowOnly: nextLocalPowOnly } : {})
+      };
+
+      const configFile = paths.configFile || paths.absConfigFile || "";
+      if (configFile) {
+        persistNanoConfigPatch(configFile, {
+          ...(rpcUrl ? { rpcUrl } : {}),
+          ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
+          ...(nextLocalPowOnly !== undefined ? { localPowOnly: nextLocalPowOnly } : {})
+        });
+      }
+
+      cachedNanoHealthAt = 0;
+
+      if (typeof nanoBridge.sweepReceivableBlocks === "function") {
+        nanoBridge.sweepReceivableBlocks().catch(() => {});
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        walletAddress: nanoBridge.getActiveWalletAddress?.() || "",
+        hasNodeSeed: Boolean(nanoBridge.hasNodeSeed?.()),
+        rpcConfig: updatedRpc
+      });
+      return true;
+    }
+
     if (req.method === "POST" && pathname === "/api/nano/wallet/init") {
       const body = await readJsonBody(req);
       const cleanSeed = String(body.seed || "").trim().toUpperCase();
@@ -202,7 +298,7 @@ export function createGovernanceRoutesHandler({
 
       const targetKeystorePath =
         nanoBridge?.keystorePath ||
-        path.resolve(config?.storage?.dataDir || "./data", "nano-keystore.json");
+        path.resolve(paths.absData || config?.storage?.dataDir || "./data", "nano-keystore.json");
       const accountIndex = Number.isInteger(config?.nano?.accountIndex) ? config.nano.accountIndex : 0;
 
       try {

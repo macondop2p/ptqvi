@@ -15,6 +15,7 @@
   "dependencies": {
     "bittorrent-tracker": "^11.2.3",
     "nanocurrency": "^2.5.0",
+    "node-datachannel": "^0.33.7",
     "openpgp": "^5.11.3",
     "webtorrent": "^2.8.5"
   },

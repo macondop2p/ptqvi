@@ -1,11 +1,19 @@
 /* ========================================================================
-   PTQVI NODE — COMPONENTE WEB DE MODALES (BILLETERA, MAGNETS, SEED & PGP)
+   PTQVI NODE — COMPONENTE WEB DE MODALES (BILLETERA, RPC, MAGNETS & PGP)
    ubicacion: ui/components/modals-container.js
    ======================================================================== */
 
 const NANO_ADDRESS_REGEX = /^(nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/i;
 const NANO_SEED_HEX_REGEX = /^[0-9a-f]{64}$/i;
 const PGP_FINGERPRINT_REGEX = /^[a-f0-9]{40}$/i;
+
+const RPC_PRESETS = new Set([
+  "https://rpc.nano.to",
+  "https://rainstorm.city/api",
+  "https://nano.app/api/rpc",
+  "https://nodes.nanolify.com/0",
+  "http://127.0.0.1:7076"
+]);
 
 class NanflixModals extends HTMLElement {
   constructor() {
@@ -83,13 +91,72 @@ class NanflixModals extends HTMLElement {
             </div>
           </div>
 
-          <!-- Bloque 2: Bóveda Criptográfica Nano (Semilla + Contraseña Keystore) -->
+          <!-- Bloque 2: Nodo RPC Gratuito + PoW Local en CPU -->
           <div class="border-t border-slate-800 pt-2.5 mb-3 space-y-2">
-            <div class="text-slate-300 font-semibold">🔐 Activar / Actualizar Bóveda Firmante (Keystore en Disco)</div>
+            <div class="flex items-center justify-between">
+              <label for="nano-rpc-preset" class="text-slate-300 font-semibold">
+                🌐 Nodo RPC Nano (Plan Gratuito)
+              </label>
+              <span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-800/60 font-mono">
+                ⚡ PoW Local CPU
+              </span>
+            </div>
+
+            <select
+              id="nano-rpc-preset"
+              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-slate-200 font-mono">
+              <option value="https://rpc.nano.to">https://rpc.nano.to (Free Tier + API Key)</option>
+              <option value="https://rainstorm.city/api">https://rainstorm.city/api (Público Gratuito)</option>
+              <option value="https://nano.app/api/rpc">https://nano.app/api/rpc (Público Gratuito)</option>
+              <option value="https://nodes.nanolify.com/0">https://nodes.nanolify.com/0 (Público Gratuito)</option>
+              <option value="http://127.0.0.1:7076">http://127.0.0.1:7076 (Nodo Nano Local)</option>
+              <option value="custom">URL Personalizada...</option>
+            </select>
+
+            <input
+              type="url"
+              id="nano-rpc-url"
+              value="https://rpc.nano.to"
+              placeholder="https://rpc.nano.to"
+              class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-cyan-300 font-mono"
+            />
+
+            <div>
+              <label for="nano-rpc-free-apikey" class="block text-slate-400 mb-1">
+                API Key Gratuita RPC (opcional — recomendada para rpc.nano.to):
+              </label>
+              <div class="flex gap-2">
+                <input
+                  type="password"
+                  id="nano-rpc-free-apikey"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Dejar vacío para conservar clave actual o usar sin key..."
+                  class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-amber-300 font-mono"
+                />
+                <button
+                  type="button"
+                  data-toggle-input="nano-rpc-free-apikey"
+                  aria-label="Mostrar u ocultar API Key RPC"
+                  class="bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700/80 px-2.5 py-1 rounded shrink-0">
+                  👁️
+                </button>
+              </div>
+            </div>
+
+            <label class="flex items-center gap-2 text-slate-400 cursor-pointer select-none pt-0.5">
+              <input type="checkbox" id="nano-local-pow-only" checked class="accent-cyan-500" />
+              <span>Generar Proof-of-Work en CPU local (evita HTTP 402 y timeouts RPC)</span>
+            </label>
+          </div>
+
+          <!-- Bloque 3: Bóveda Criptográfica Nano (Semilla + Contraseña Keystore) -->
+          <div class="border-t border-slate-800 pt-2.5 mb-3 space-y-2">
+            <div class="text-slate-300 font-semibold">🔐 Bóveda Firmante en Disco (Keystore AES-256-GCM)</div>
 
             <div>
               <label for="custody-seed" class="block text-slate-400 mb-1">
-                Semilla o Clave Privada Nano (64 caracteres hex):
+                Semilla o Clave Privada Nano (64 hex — opcional si ya existe keystore):
               </label>
               <div class="flex gap-2">
                 <input
@@ -98,7 +165,7 @@ class NanflixModals extends HTMLElement {
                   maxlength="64"
                   autocomplete="new-password"
                   spellcheck="false"
-                  placeholder="Dejar vacío para conservar la semilla actual del nodo..."
+                  placeholder="Dejar vacío para solo desbloquear el keystore actual..."
                   class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-cyan-300 font-mono uppercase"
                 />
                 <button
@@ -113,7 +180,7 @@ class NanflixModals extends HTMLElement {
 
             <div>
               <label for="custody-passphrase" class="block text-slate-400 mb-1">
-                Contraseña del Keystore (mínimo 8 caracteres — cifrado AES-256-GCM):
+                Contraseña del Keystore (mínimo 8 caracteres):
               </label>
               <div class="flex gap-2">
                 <input
@@ -121,7 +188,7 @@ class NanflixModals extends HTMLElement {
                   id="custody-passphrase"
                   autocomplete="new-password"
                   spellcheck="false"
-                  placeholder="Clave para cifrar y desbloquear nano-keystore.json..."
+                  placeholder="Clave para cifrar o desbloquear nano-keystore.json..."
                   class="w-full bg-slate-950 border border-slate-800 rounded p-2 text-emerald-300 font-mono"
                 />
                 <button
@@ -155,7 +222,7 @@ class NanflixModals extends HTMLElement {
               type="button"
               id="btn-guardar-wallet"
               class="bg-cyan-950/80 hover:bg-slate-800 border border-slate-700/80 text-cyan-400 font-bold px-3 py-2 rounded w-full transition-colors">
-              💾 Guardar Credenciales
+              💾 Guardar Configuración
             </button>
             <button
               type="button"
@@ -407,6 +474,7 @@ class NanflixModals extends HTMLElement {
   _clearSensitiveWalletInputs() {
     const seedInput = this.querySelector("#custody-seed");
     const passInput = this.querySelector("#custody-passphrase");
+    const rpcKeyInput = this.querySelector("#nano-rpc-free-apikey");
     if (seedInput) {
       seedInput.value = "";
       seedInput.type = "password";
@@ -414,6 +482,10 @@ class NanflixModals extends HTMLElement {
     if (passInput) {
       passInput.value = "";
       passInput.type = "password";
+    }
+    if (rpcKeyInput) {
+      rpcKeyInput.value = "";
+      rpcKeyInput.type = "password";
     }
   }
 
@@ -423,6 +495,10 @@ class NanflixModals extends HTMLElement {
     const balanceEl = this.querySelector("#wallet-modal-balance");
     const rpcBadge = this.querySelector("#wallet-rpc-badge");
     const modeBadge = this.querySelector("#wallet-custody-mode");
+    const rpcPreset = this.querySelector("#nano-rpc-preset");
+    const rpcUrlInput = this.querySelector("#nano-rpc-url");
+    const rpcKeyInput = this.querySelector("#nano-rpc-free-apikey");
+    const localPowCheck = this.querySelector("#nano-local-pow-only");
 
     if (addrInput) {
       addrInput.value = window.appState?.myWallet || "nano_sin_configurar";
@@ -435,6 +511,28 @@ class NanflixModals extends HTMLElement {
       const bal = Number(window.appState?.saldoWallet || 0);
       balanceEl.textContent = `${bal.toFixed(11)} XNO`;
     }
+
+    const rpcCfg = window.appState?.tulpa?.rpcConfig || {};
+    const activeRpcUrl =
+      rpcCfg.primaryRpc || localStorage.getItem("ptqvi_nano_rpc_url") || "https://rpc.nano.to";
+
+    if (rpcUrlInput) {
+      rpcUrlInput.value = activeRpcUrl;
+    }
+    if (rpcPreset) {
+      rpcPreset.value = RPC_PRESETS.has(activeRpcUrl) ? activeRpcUrl : "custom";
+    }
+    if (rpcKeyInput && rpcCfg.hasApiKey) {
+      rpcKeyInput.placeholder = "•••••••• (API Key configurada — escribir para reemplazar)";
+    }
+    if (localPowCheck) {
+      const savedLocalPow = localStorage.getItem("ptqvi_nano_local_pow");
+      localPowCheck.checked =
+        typeof rpcCfg.localPowOnly === "boolean"
+          ? rpcCfg.localPowOnly
+          : savedLocalPow !== "false";
+    }
+
     if (rpcBadge) {
       const rpcOk = Boolean(window.appState?.tulpa?.stoneNanoRpc);
       rpcBadge.textContent = rpcOk ? "● RPC Nano Conectado" : "○ RPC Nano Offline";
@@ -517,7 +615,18 @@ class NanflixModals extends HTMLElement {
   }
 
   _bindEvents() {
-    // 1. Wallet Nano: Copiar dirección, Pocket, Settle, Token Admin y Bóveda Keystore
+    // Sincronizar preset de nodo RPC gratuito con campo URL
+    this.querySelector("#nano-rpc-preset")?.addEventListener("change", (e) => {
+      const val = String(e.target.value || "").trim();
+      const urlInput = this.querySelector("#nano-rpc-url");
+      if (val && val !== "custom" && urlInput) {
+        urlInput.value = val;
+      } else if (val === "custom") {
+        urlInput?.focus();
+      }
+    });
+
+    // 1. Wallet Nano: Copiar dirección, Pocket, Settle, RPC gratuito y Bóveda Keystore
     this.querySelector("#btn-copiar-wallet")?.addEventListener("click", async () => {
       const addr = this.querySelector("#custody-address")?.value.trim() || "";
       if (!addr || !NANO_ADDRESS_REGEX.test(addr)) return;
@@ -541,7 +650,7 @@ class NanflixModals extends HTMLElement {
         const count = Number(res.pocketedCount) || 0;
         window.registrarHandshakeLog?.(
           count > 0
-            ? `💰 Nodo PTQVI embolsó ${count} bloque(s) XNO pendientes.`
+            ? `💰 Nodo PTQVI embolsó ${count} bloque(s) XNO pendientes (PoW local).`
             : "ℹ️ No hay bloques Nano pendientes por embolsar.",
           count > 0 ? "exito" : "info"
         );
@@ -587,25 +696,34 @@ class NanflixModals extends HTMLElement {
       if (this._submitting) return;
 
       const tokenVal = this.querySelector("#nano-api-key")?.value.trim() || "";
+      const rpcUrl = this.querySelector("#nano-rpc-url")?.value.trim() || "https://rpc.nano.to";
+      const freeApiKey = this.querySelector("#nano-rpc-free-apikey")?.value.trim() || "";
+      const localPowOnly = Boolean(this.querySelector("#nano-local-pow-only")?.checked);
       const seedVal = this.querySelector("#custody-seed")?.value.trim().toUpperCase() || "";
       const passVal = this.querySelector("#custody-passphrase")?.value || "";
 
-      // Validar campos de bóveda solo si el usuario ingresó semilla o contraseña
-      if (seedVal || passVal) {
-        if (!NANO_SEED_HEX_REGEX.test(seedVal)) {
-          window.registrarHandshakeLog?.(
-            "⚠️ La semilla o clave privada Nano debe tener exactamente 64 caracteres hexadecimales.",
-            "error"
-          );
-          return;
-        }
-        if (passVal.trim().length < 8) {
-          window.registrarHandshakeLog?.(
-            "⚠️ La contraseña del keystore debe tener al menos 8 caracteres visibles.",
-            "error"
-          );
-          return;
-        }
+      if (rpcUrl && !/^https?:\/\/.+/i.test(rpcUrl)) {
+        window.registrarHandshakeLog?.(
+          "⚠️ La URL del nodo RPC Nano debe iniciar con http:// o https://.",
+          "error"
+        );
+        return;
+      }
+
+      // Validar semilla si se proporcionó; permitir passphrase sola para desbloquear keystore existente
+      if (seedVal && !NANO_SEED_HEX_REGEX.test(seedVal)) {
+        window.registrarHandshakeLog?.(
+          "⚠️ La semilla o clave privada Nano debe tener exactamente 64 caracteres hexadecimales.",
+          "error"
+        );
+        return;
+      }
+      if ((seedVal || passVal) && passVal.trim().length < 8) {
+        window.registrarHandshakeLog?.(
+          "⚠️ La contraseña del keystore debe tener al menos 8 caracteres visibles.",
+          "error"
+        );
+        return;
       }
 
       if (tokenVal) {
@@ -613,6 +731,8 @@ class NanflixModals extends HTMLElement {
       } else {
         localStorage.removeItem("ptqvi_admin_token");
       }
+      localStorage.setItem("ptqvi_nano_rpc_url", rpcUrl);
+      localStorage.setItem("ptqvi_nano_local_pow", String(localPowOnly));
       if (window.appState) {
         window.appState.adminToken = tokenVal;
       }
@@ -623,28 +743,48 @@ class NanflixModals extends HTMLElement {
       btn.textContent = "⏳ Guardando...";
 
       try {
+        // 1. Aplicar configuración de nodo RPC gratuito + PoW local CPU en memoria
+        await window.ptqviApiRequest("/nano/config", {
+          method: "POST",
+          body: {
+            rpcUrl,
+            ...(freeApiKey ? { apiKey: freeApiKey } : {}),
+            localPowOnly,
+            ...(!seedVal && passVal ? { passphrase: passVal } : {})
+          }
+        });
+
+        // 2. Si se ingresó una semilla nueva, inicializar/re-cifrar keystore en disco
         if (seedVal) {
           const res = await window.ptqviApiRequest("/nano/wallet/init", {
             method: "POST",
             body: { seed: seedVal, passphrase: passVal }
           });
-          this._clearSensitiveWalletInputs();
           window.registrarHandshakeLog?.(
-            `🔐 Bóveda Nano activada en disco (${res.address || "nano_..."}).`,
+            `🔐 Bóveda Nano activada en disco (${res.address || "nano_..."}) | PoW Local: ${localPowOnly ? "ON" : "AUTO"}.`,
+            "exito"
+          );
+        } else if (passVal) {
+          window.registrarHandshakeLog?.(
+            `🔓 Keystore desbloqueado y RPC configurado (${rpcUrl} | PoW Local CPU).`,
             "exito"
           );
         } else {
-          window.registrarHandshakeLog?.("✅ Token de administración PTQVI actualizado.", "exito");
+          window.registrarHandshakeLog?.(
+            `✅ Configuración RPC guardada (${rpcUrl} | PoW Local: ${localPowOnly ? "CPU" : "RPC+CPU"}).`,
+            "exito"
+          );
         }
 
+        this._clearSensitiveWalletInputs();
         window.cerrarModal("modal-wallet");
         await window.sincronizarConDemonioPtqvi?.();
       } catch (err) {
-        window.registrarHandshakeLog?.(`❌ Error guardando credenciales: ${err.message}`, "error");
+        window.registrarHandshakeLog?.(`❌ Error guardando configuración: ${err.message}`, "error");
       } finally {
         this._submitting = false;
         btn.disabled = false;
-        btn.textContent = "💾 Guardar Credenciales";
+        btn.textContent = "💾 Guardar Configuración";
       }
     });
 

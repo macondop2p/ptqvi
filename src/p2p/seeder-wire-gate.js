@@ -19,8 +19,14 @@ export function createSeederWireGate({
 } = {}) {
   const peerLogCooldowns = new Map();
 
-  function shouldLogPeerEvent(infoHash, peerId) {
-    const key = `${infoHash}:${peerId}`;
+  function shouldLogGateTimeout(infoHash, peerId) {
+    const cleanHash = normalizeInfoHash(infoHash) || "unknown-hash";
+    const hexId = peerIdToHex(peerId);
+    // Agrupar por enjambre + prefijo de cliente (8 bytes / 16 hex, ej. 2d5757303130392d = -WW0109-)
+    // para evitar ráfagas cuando WebTorrent genera sufijos aleatorios al reconectar
+    const clientPrefix = hexId ? hexId.slice(0, 16) : "unknown-client";
+    const key = `${cleanHash}:${clientPrefix}`;
+
     const now = Date.now();
     const lastTs = peerLogCooldowns.get(key) || 0;
     if (now - lastTs < WIRE_LOG_COOLDOWN_MS) {
@@ -42,10 +48,11 @@ export function createSeederWireGate({
    */
   function isPeerAuthorizedForTransfer(infoHash, peerId) {
     if (!wireManager?.getSwarmSnapshot) return false;
+    const cleanHash = normalizeInfoHash(infoHash);
     const cleanPeerId = peerIdToHex(peerId);
-    if (!cleanPeerId) return false;
+    if (!cleanHash || !cleanPeerId) return false;
 
-    const snapshot = wireManager.getSwarmSnapshot(infoHash);
+    const snapshot = wireManager.getSwarmSnapshot(cleanHash);
     if (!Array.isArray(snapshot)) return false;
 
     const peerRecord = snapshot.find((p) => peerIdToHex(p?.peerId) === cleanPeerId);
@@ -230,7 +237,7 @@ export function createSeederWireGate({
 
           const currentHash = getHash();
           const currentPeerId = resolveCanonicalId();
-          if (shouldLogPeerEvent(currentHash, currentPeerId)) {
+          if (shouldLogGateTimeout(currentHash, currentPeerId)) {
             console.debug(
               `[PTQVI BEP10-GATE] Túnel cerrado para peer ${String(currentPeerId).slice(0, 16)}... (sin credenciales PGP/XNO en ${BEP10_HANDSHAKE_TIMEOUT_MS}ms).`
             );

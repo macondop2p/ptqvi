@@ -26,11 +26,9 @@
     ]
   },
   "nano": {
-    "rpcUrl": "https://rainstorm.city/api",
+    "rpcUrl": "https://rpc.nano.to",
     "fallbackRpcUrls": [
-      "https://nodes.nanolify.com/0",
-      "https://nano.app/api/rpc",
-      "https://rpc.nano.to"
+      "https://rainstorm.city/api"
     ],
     "rpcTimeoutMs": 5000,
     "localRpcTimeoutMs": 2000,

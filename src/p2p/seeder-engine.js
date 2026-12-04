@@ -40,7 +40,8 @@ export function createPtqviSeederEngine({
   const absTorrentsDir = path.resolve(torrentsDir);
   const registry = createSeederRegistry(dataDir);
 
-  const localTrackerUrl = `ws://127.0.0.1:${config?.network?.trackerWsPort || 8000}`;
+  const trackerPort = config?.network?.trackerWsPort || 8000;
+  const localTrackerUrl = `ws://127.0.0.1:${trackerPort}`;
   const bootstrapTrackers = Array.isArray(config?.p2p?.bootstrapTrackers)
     ? config.p2p.bootstrapTrackers.filter((u) => !/tracker\.btorrent\.xyz/i.test(String(u)))
     : [
@@ -50,7 +51,7 @@ export function createPtqviSeederEngine({
 
   const announceTrackers = Array.from(new Set([localTrackerUrl, ...bootstrapTrackers]));
 
-  // DHT habilitado para descubrimiento descentralizado; descarga condicionada por seeder-wire-gate.js
+  // Única instancia WebTorrent con DHT habilitado; descarga condicionada por seeder-wire-gate.js
   const client = new WebTorrent({ dht: true });
 
   const inFlightSeeds = new Map();
@@ -86,7 +87,7 @@ export function createPtqviSeederEngine({
     return entry;
   }
 
-  const { attachWireTracking } = createSeederWireGate({
+  const { isPeerAuthorizedForTransfer, attachWireTracking } = createSeederWireGate({
     wireManager,
     trustVerifier,
     pushMonitorLog
@@ -541,7 +542,7 @@ export function createPtqviSeederEngine({
           progress: Number(((t.progress || 0) * 100).toFixed(1)),
           done: Boolean(t.done || t.progress >= 1),
           numPeers: t.numPeers || 0,
-          verifiedPeers: peersSnapshot.filter((p) => Boolean(p.wallet || p.pgpFingerprint)).length,
+          verifiedPeers: peersSnapshot.filter((p) => isPeerAuthorizedForTransfer(hash, p.peerId)).length,
           downloadSpeedKB: Number(((t.downloadSpeed || 0) / 1024).toFixed(1)),
           uploadSpeedKB: Number(((t.uploadSpeed || 0) / 1024).toFixed(1)),
           uploadedChunks16KB: Math.round((t.uploaded || 0) / WIRE_CHUNK_BYTES),
