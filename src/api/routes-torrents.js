@@ -13,6 +13,33 @@ import { parseMultipartUpload } from "./multipart-parser.js";
 const MAX_CONSUMED_TX_HISTORY = 5000;
 const VALID_MAGNET_BTIH_REGEX = /^magnet:\?.*xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)/i;
 const NANO_WALLET_REGEX = /^(?:nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/i;
+const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
+
+function base32ToHex40(base32Str) {
+  const clean = String(base32Str || "").trim().toLowerCase();
+  if (clean.length !== 32) return "";
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) return "";
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return bytes.length === 20 ? Buffer.from(bytes).toString("hex") : "";
+}
+
+function extractNormalizedBtih(magnetURI) {
+  const match = String(magnetURI || "").trim().match(VALID_MAGNET_BTIH_REGEX);
+  if (!match) return "";
+  const raw = match[1].toLowerCase();
+  return raw.length === 32 ? base32ToHex40(raw) : raw;
+}
 
 function isInsideDirectory(parentDir, targetPath) {
   const rel = path.relative(path.resolve(parentDir), path.resolve(targetPath));
@@ -42,37 +69,57 @@ export function createTorrentRoutesHandler({
   const dataDir = path.resolve(paths.absData || "./data");
   const torrentsDir = path.resolve(paths.absTorrents || path.join(dataDir, "torrents"));
   const consumedTxFile = path.join(dataDir, "consumed-replication-txs.json");
-  const consumedTxHashes = new Set();
+  // Map<txHashUpper, { infoHash: string, consumedAt: string }>
+  const consumedTxRecords = new Map();
   const inFlightTxHashes = new Set();
 
   try {
     if (fs.existsSync(consumedTxFile)) {
-      const savedList = JSON.parse(
+      const parsed = JSON.parse(
         fs.readFileSync(consumedTxFile, "utf-8").replace(/^\uFEFF/, "")
       );
-      if (Array.isArray(savedList)) {
-        savedList.slice(-MAX_CONSUMED_TX_HISTORY).forEach((h) => {
+      if (Array.isArray(parsed)) {
+        // Migración automática desde formato array legado
+        parsed.slice(-MAX_CONSUMED_TX_HISTORY).forEach((h) => {
           const norm = String(h || "").trim().toUpperCase();
-          if (/^[0-9A-F]{64}$/.test(norm)) consumedTxHashes.add(norm);
+          if (/^[0-9A-F]{64}$/.test(norm)) {
+            consumedTxRecords.set(norm, { infoHash: "", consumedAt: "" });
+          }
         });
+      } else if (parsed && typeof parsed === "object") {
+        Object.entries(parsed)
+          .slice(-MAX_CONSUMED_TX_HISTORY)
+          .forEach(([hash, meta]) => {
+            const norm = String(hash || "").trim().toUpperCase();
+            if (/^[0-9A-F]{64}$/.test(norm)) {
+              consumedTxRecords.set(norm, {
+                infoHash: String(meta?.infoHash || "").trim().toLowerCase(),
+                consumedAt: String(meta?.consumedAt || "")
+              });
+            }
+          });
       }
     }
   } catch (err) {
     console.warn(`[PTQVI ROUTES] No se pudo cargar historial de TX consumidas: ${err.message}`);
   }
 
-  function markTxHashConsumed(txHash) {
+  function markTxHashConsumed(txHash, infoHash = "") {
     if (!txHash) return;
-    if (consumedTxHashes.size >= MAX_CONSUMED_TX_HISTORY) {
-      const oldest = consumedTxHashes.values().next().value;
-      if (oldest) consumedTxHashes.delete(oldest);
+    if (consumedTxRecords.size >= MAX_CONSUMED_TX_HISTORY) {
+      const oldest = consumedTxRecords.keys().next().value;
+      if (oldest) consumedTxRecords.delete(oldest);
     }
-    consumedTxHashes.add(txHash);
+    consumedTxRecords.set(txHash, {
+      infoHash: String(infoHash || "").trim().toLowerCase(),
+      consumedAt: new Date().toISOString()
+    });
 
     try {
       fs.mkdirSync(dataDir, { recursive: true });
       const tmpPath = `${consumedTxFile}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify([...consumedTxHashes], null, 2), "utf-8");
+      const serialized = Object.fromEntries(consumedTxRecords.entries());
+      fs.writeFileSync(tmpPath, JSON.stringify(serialized, null, 2), "utf-8");
       fs.renameSync(tmpPath, consumedTxFile);
     } catch (err) {
       console.warn(`[PTQVI ROUTES] Error persistiendo TX consumida: ${err.message}`);
@@ -147,7 +194,8 @@ export function createTorrentRoutesHandler({
 
       const body = await readJsonBody(req);
       const magnet = String(body.magnetURI || body.magnetUri || body.magnet || "").trim();
-      if (!magnet || !VALID_MAGNET_BTIH_REGEX.test(magnet)) {
+      const requestedBtih = extractNormalizedBtih(magnet);
+      if (!magnet || !requestedBtih) {
         throw new HttpError(
           400,
           "magnetURI inválido o ausente: se requiere hash BTIH válido (40 hex)."
@@ -173,7 +221,26 @@ export function createTorrentRoutesHandler({
           return true;
         }
 
-        if (consumedTxHashes.has(txHash)) {
+        const existingRecord = consumedTxRecords.get(txHash);
+        if (existingRecord) {
+          // Idempotencia: si es un reintento para el MISMO infoHash, asegurar descarga y responder 200 OK
+          if (existingRecord.infoHash && existingRecord.infoHash === requestedBtih) {
+            const added = await seederEngine.addMagnetToNode(magnet, {
+              role,
+              creatorWallet: cleanCreator,
+              name: cleanTitle
+            });
+            sendJson(res, 200, {
+              ok: true,
+              status: "ALREADY_REPLICATING",
+              infoHash: added.infoHash,
+              name: added.name,
+              magnetURI: added.magnetURI,
+              verifiedTxHash: txHash
+            });
+            return true;
+          }
+
           sendJson(res, 402, {
             ok: false,
             error: `El txHash ${txHash} ya fue utilizado previamente en otra orden de replicación.`
@@ -210,7 +277,7 @@ export function createTorrentRoutesHandler({
             return true;
           }
 
-          markTxHashConsumed(txHash);
+          markTxHashConsumed(txHash, requestedBtih);
         } finally {
           inFlightTxHashes.delete(txHash);
         }

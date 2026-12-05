@@ -25,13 +25,25 @@ function installProcessGuards() {
   if (_globalGuardsInstalled) return;
   _globalGuardsInstalled = true;
 
+  let recentCrashCount = 0;
+  let lastCrashTs = 0;
+
   process.on("uncaughtException", (err) => {
     const detail = err?.stack || String(err);
     if (_activeBootsInProgress > 0) {
       console.error(`[PTQVI FATAL] Error crítico durante el arranque:\n${detail}`);
       process.exit(1);
     }
+
+    const now = Date.now();
+    recentCrashCount = now - lastCrashTs < 5000 ? recentCrashCount + 1 : 1;
+    lastCrashTs = now;
+
     console.error(`[PTQVI DAEMON WARN] Excepción asíncrona capturada:\n${detail}`);
+    if (recentCrashCount >= 5) {
+      console.error("[PTQVI FATAL] Demasiadas excepciones consecutivas; reiniciando proceso.");
+      process.exit(1);
+    }
   });
 
   process.on("unhandledRejection", (reason) => {
@@ -92,7 +104,9 @@ export function loadConfig(overrides = {}) {
 
   return {
     ...base,
-    nodeName: String(overrides.nodeName || process.env.PTQVI_NODE_NAME || base.nodeName || "PTQVI-NODE").trim(),
+    nodeName: String(
+      overrides.nodeName || process.env.PTQVI_NODE_NAME || base.nodeName || "PTQVI-NODE"
+    ).trim(),
     network: {
       ...base.network,
       host: String(overrides.host || process.env.PTQVI_HOST || base.network?.host || "0.0.0.0").trim(),
@@ -128,12 +142,20 @@ function ensureStorageDirs(storageConfig = {}) {
   };
 }
 
-async function safeStopResource(label, fn) {
+async function safeStopResource(label, fn, timeoutMs = 1500) {
   if (typeof fn !== "function") return;
+  let timer = null;
   try {
-    await fn();
+    await Promise.race([
+      Promise.resolve().then(() => fn()),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timeout (${timeoutMs}ms)`)), timeoutMs);
+      })
+    ]);
   } catch (err) {
     console.warn(`[PTQVI DAEMON WARN] Error deteniendo ${label}: ${err?.message || err}`);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -251,6 +273,9 @@ export async function startPtqviDaemon(overrides = {}) {
     console.log(` Wire BEP-10  : ${EXTENSION_NAME}`);
     console.log(` Wallet Nodo  : ${activeWallet}`);
     console.log(` Almacén      : ${paths.absTorrents}`);
+    if (process.platform === "win32" && process.stdout.isTTY) {
+      console.log(" Tip Windows  : Si la consola se pausa al hacer clic, pulsa Esc/Enter.");
+    }
     console.log("=========================================================");
 
     // 8. Restauración aislada de bobinas persistidas en disco
@@ -282,23 +307,31 @@ export async function startPtqviDaemon(overrides = {}) {
       process.off("SIGTERM", onSignal);
       process.off("SIGBREAK", onSignal);
 
+      // Segunda pulsación de Ctrl+C fuerza salida inmediata sin esperar sockets
+      const forceImmediateExit = () => {
+        console.warn("\n[PTQVI DAEMON] Salida inmediata solicitada.");
+        process.exit(130);
+      };
+      process.once("SIGINT", forceImmediateExit);
+      process.once("SIGBREAK", forceImmediateExit);
+
       paymentEngine?.stopAutoSettlement?.();
       nanoBridge?.stopAutoPocket?.();
 
-      await safeStopResource("HTTP Server", () => httpServer?.stop?.());
-      await safeStopResource("Seeder Engine", () => seederEngine?.stop?.());
-      await safeStopResource("Tracker WS", () => tracker?.stop?.());
-      await safeStopResource("Wire Manager", () => wireManager?.stop?.());
-      await safeStopResource("Trust Verifier", () => trustVerifier?.flush?.());
+      // Cierre acotado por etapa (máx 1.5s por servicio para evitar bloqueos de keep-alive/WebRTC)
+      await safeStopResource("HTTP Server", () => httpServer?.stop?.(), 1000);
+      await safeStopResource("Seeder Engine", () => seederEngine?.stop?.(), 1500);
+      await safeStopResource("Tracker WS", () => tracker?.stop?.(), 800);
+      await safeStopResource("Wire Manager", () => wireManager?.stop?.(), 500);
+      await safeStopResource("Trust Verifier", () => trustVerifier?.flush?.(), 500);
     };
 
     const onSignal = async () => {
-      console.log("\n[PTQVI DAEMON] Apagando servicios de forma segura...");
+      console.log("\n[PTQVI DAEMON] Apagando servicios (pulsa Ctrl+C de nuevo para forzar)...");
       const forceExitTimer = setTimeout(() => {
         console.warn("[PTQVI DAEMON] Tiempo de cierre agotado, forzando salida.");
-        process.exit(1);
-      }, 5000);
-      forceExitTimer.unref();
+        process.exit(0);
+      }, 3000);
 
       try {
         await stopAllServices();
@@ -330,11 +363,11 @@ export async function startPtqviDaemon(overrides = {}) {
     // Reversión limpia si algún servicio falló durante el arranque
     paymentEngine?.stopAutoSettlement?.();
     nanoBridge?.stopAutoPocket?.();
-    await safeStopResource("HTTP Server", () => httpServer?.stop?.());
-    await safeStopResource("Seeder Engine", () => seederEngine?.stop?.());
-    await safeStopResource("Tracker WS", () => tracker?.stop?.());
-    await safeStopResource("Wire Manager", () => wireManager?.stop?.());
-    await safeStopResource("Trust Verifier", () => trustVerifier?.flush?.());
+    await safeStopResource("HTTP Server", () => httpServer?.stop?.(), 1000);
+    await safeStopResource("Seeder Engine", () => seederEngine?.stop?.(), 1500);
+    await safeStopResource("Tracker WS", () => tracker?.stop?.(), 800);
+    await safeStopResource("Wire Manager", () => wireManager?.stop?.(), 500);
+    await safeStopResource("Trust Verifier", () => trustVerifier?.flush?.(), 500);
     throw bootErr;
   } finally {
     _activeBootsInProgress = Math.max(0, _activeBootsInProgress - 1);

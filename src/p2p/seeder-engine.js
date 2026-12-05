@@ -25,6 +25,21 @@ import { createSeederWireGate } from "./seeder-wire-gate.js";
 
 const MAX_BROWSER_MONITOR_LOGS = 120;
 
+function extractTrackersFromMagnet(magnetURI) {
+  const trackers = [];
+  try {
+    const query = String(magnetURI || "").split("?")[1] || "";
+    const params = new URLSearchParams(query);
+    for (const tr of params.getAll("tr")) {
+      const clean = String(tr || "").trim();
+      if (clean && !/tracker\.btorrent\.xyz/i.test(clean)) {
+        trackers.push(clean);
+      }
+    }
+  } catch {}
+  return trackers;
+}
+
 /**
  * Crea el motor P2P persistente en disco para el nodo dedicado PTQVI.
  */
@@ -122,11 +137,19 @@ export function createPtqviSeederEngine({
   }
 
   /**
-   * Siembra un archivo local en disco generando un .torrent BEP-3 en Buffer.
+   * Siembra un archivo local en disco generando un .torrent BEP-3 en Buffer,
+   * respetando el pieceLength original cuando se restaura desde disco.
    */
   function seedLocalFile(
     filePath,
-    { name = "", creatorWallet = "", role = "REEL", copyToStore = true } = {}
+    {
+      name = "",
+      creatorWallet = "",
+      role = "REEL",
+      copyToStore = true,
+      pieceLength = 0,
+      expectedInfoHash = ""
+    } = {}
   ) {
     const rawPath = String(filePath || "").trim();
     if (!rawPath) {
@@ -160,6 +183,8 @@ export function createPtqviSeederEngine({
 
     const task = (async () => {
       const cleanCreator = normalizeCreatorWallet(creatorWallet);
+      const forcedPieceLength = Math.max(0, Math.floor(Number(pieceLength) || 0));
+      const normalizedExpectedHash = normalizeInfoHash(expectedInfoHash);
       let copiedFileCreated = false;
 
       if (copyToStore) {
@@ -173,16 +198,23 @@ export function createPtqviSeederEngine({
       const displayName = String(name || safeBaseName).trim() || safeBaseName;
 
       try {
-        const built = await buildTorrentBufferFromFile(targetPath, announceTrackers);
+        const buildOpts = forcedPieceLength > 0 ? { pieceLength: forcedPieceLength } : {};
+        const built = await buildTorrentBufferFromFile(targetPath, announceTrackers, buildOpts);
         if (!built?.torrentBuffer || !(built.torrentBuffer instanceof Uint8Array)) {
           throw new Error("El generador BEP-3 no devolvió un Buffer .torrent válido.");
+        }
+
+        if (normalizedExpectedHash && built.infoHash !== normalizedExpectedHash) {
+          throw new Error(
+            `El infoHash calculado (${built.infoHash.slice(0, 12)}...) no coincide con el esperado (${normalizedExpectedHash.slice(0, 12)}...).`
+          );
         }
 
         pushMonitorLog(
           "info",
           "BEP3-BUILD",
-          `Descriptor BEP-3 generado para "${displayName}" (${(built.fileSize / (1024 * 1024)).toFixed(1)} MB)`,
-          { infoHash: built.infoHash, sizeBytes: built.fileSize }
+          `Descriptor BEP-3 generado para "${displayName}" (${(built.fileSize / (1024 * 1024)).toFixed(1)} MB | pieza ${Math.round(built.pieceLength / 1024)} KB)`,
+          { infoHash: built.infoHash, sizeBytes: built.fileSize, pieceLength: built.pieceLength }
         );
 
         const alreadyActive = findActiveTorrent(built.infoHash);
@@ -200,7 +232,9 @@ export function createPtqviSeederEngine({
             magnetURI,
             creatorWallet: cleanCreator,
             role,
-            sizeBytes: built.fileSize
+            sizeBytes: built.fileSize,
+            pieceLength: built.pieceLength,
+            completed: true
           });
           return { ...saved, torrent: alreadyActive };
         }
@@ -236,6 +270,7 @@ export function createPtqviSeederEngine({
             settled = true;
 
             const infoHash = normalizeInfoHash(torrent.infoHash) || built.infoHash;
+            const effectivePieceLength = Number(torrent.pieceLength) || built.pieceLength;
             const magnetURI = buildNanflixMagnetURI({
               infoHash,
               name: displayName,
@@ -250,14 +285,16 @@ export function createPtqviSeederEngine({
               magnetURI,
               creatorWallet: cleanCreator,
               role,
-              sizeBytes: torrent.length || built.fileSize
+              sizeBytes: torrent.length || built.fileSize,
+              pieceLength: effectivePieceLength,
+              completed: true
             });
 
             pushMonitorLog(
               "info",
               "SEEDING",
               `Sembrando "${displayName}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`,
-              { infoHash, numPeers: torrent.numPeers }
+              { infoHash, numPeers: torrent.numPeers, pieceLength: effectivePieceLength }
             );
             events.emit("torrent:seeding", saved);
 
@@ -325,10 +362,14 @@ export function createPtqviSeederEngine({
       });
     }
 
+    const mergedTrackers = Array.from(
+      new Set([...announceTrackers, ...extractTrackersFromMagnet(cleanMagnet)])
+    );
+
     const canonicalMagnet = buildCanonicalMagnet(btih, {
       name: String(name || "").trim(),
       creatorWallet: cleanCreator,
-      trackers: announceTrackers
+      trackers: mergedTrackers
     });
 
     const task = new Promise((resolve, reject) => {
@@ -351,14 +392,14 @@ export function createPtqviSeederEngine({
         "info",
         "MAGNET-ADD",
         `Buscando peers vía Trackers + DHT para ${btih.slice(0, 12)}...`,
-        { infoHash: btih, trackers: announceTrackers }
+        { infoHash: btih, trackers: mergedTrackers }
       );
 
       let torrent;
       try {
         torrent = client.add(canonicalMagnet, {
           path: absTorrentsDir,
-          announce: announceTrackers
+          announce: mergedTrackers
         });
       } catch (addErr) {
         return fail(addErr);
@@ -370,6 +411,22 @@ export function createPtqviSeederEngine({
 
       attachWireTracking(torrent);
       torrent.once("error", fail);
+
+      const markCompletedInRegistry = () => {
+        const infoHash = normalizeInfoHash(torrent.infoHash) || btih;
+        const current = registry.get(infoHash);
+        if (current) {
+          registry.upsert({
+            ...current,
+            sizeBytes: torrent.length || current.sizeBytes || 0,
+            pieceLength: Number(torrent.pieceLength) || current.pieceLength || 0,
+            completed: true
+          });
+        }
+        events.emit("torrent:completed", { infoHash });
+      };
+
+      torrent.once("done", markCompletedInRegistry);
 
       const onReady = () => {
         if (settled) return;
@@ -389,8 +446,11 @@ export function createPtqviSeederEngine({
         const persistedMagnet = buildCanonicalMagnet(infoHash, {
           name: torrent.name || name || safeFileName,
           creatorWallet: cleanCreator,
-          trackers: announceTrackers
+          trackers: mergedTrackers
         });
+
+        const isDoneNow = Boolean(torrent.done || torrent.progress >= 1);
+        const pieceLength = Number(torrent.pieceLength) || 0;
 
         const saved = finalizeAndPersist(torrent, {
           infoHash,
@@ -399,14 +459,16 @@ export function createPtqviSeederEngine({
           magnetURI: persistedMagnet,
           creatorWallet: cleanCreator,
           role,
-          sizeBytes: torrent.length || 0
+          sizeBytes: torrent.length || 0,
+          pieceLength,
+          completed: isDoneNow
         });
 
         pushMonitorLog(
           "info",
-          "REPLICATING",
-          `Descargando/Replicando "${saved.name}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`,
-          { infoHash, numPeers: torrent.numPeers, sizeBytes: saved.sizeBytes }
+          isDoneNow ? "SEEDING" : "REPLICATING",
+          `${isDoneNow ? "Sembrando" : "Descargando/Replicando"} "${saved.name}" (${infoHash.slice(0, 12)}...) | Peers: ${torrent.numPeers}`,
+          { infoHash, numPeers: torrent.numPeers, sizeBytes: saved.sizeBytes, pieceLength, completed: isDoneNow }
         );
         events.emit("torrent:added", saved);
 
@@ -477,6 +539,7 @@ export function createPtqviSeederEngine({
 
   /**
    * Restaura al arrancar todas las bobinas registradas previamente en disco.
+   * Conserva el pieceLength original para mantener idéntico el infoHash.
    */
   async function restorePersistedTorrents() {
     const entries = registry.listAll();
@@ -491,15 +554,35 @@ export function createPtqviSeederEngine({
           continue;
         }
 
-        if (entry.filePath && fs.existsSync(entry.filePath) && fs.statSync(entry.filePath).isFile()) {
+        const hasFile =
+          Boolean(entry.filePath) &&
+          fs.existsSync(entry.filePath) &&
+          fs.statSync(entry.filePath).isFile();
+        const diskSize = hasFile ? fs.statSync(entry.filePath).size : 0;
+        const expectedSize = Number(entry.sizeBytes) || 0;
+        const isCompleteOnDisk =
+          hasFile &&
+          entry.completed !== false &&
+          (expectedSize === 0 || diskSize === expectedSize);
+
+        if (isCompleteOnDisk) {
           await seedLocalFile(entry.filePath, {
             name: entry.name,
             creatorWallet: entry.creatorWallet,
             role: entry.role,
-            copyToStore: false
+            copyToStore: false,
+            pieceLength: entry.pieceLength,
+            expectedInfoHash: entry.infoHash
           });
           restored++;
         } else if (entry.magnetURI && extractBtihFromMagnet(entry.magnetURI)) {
+          if (hasFile && expectedSize > 0 && diskSize !== expectedSize) {
+            pushMonitorLog(
+              "warn",
+              "RESTORE",
+              `Archivo parcial detectado para "${entry.name}" (${(diskSize / (1024 * 1024)).toFixed(1)} / ${(expectedSize / (1024 * 1024)).toFixed(1)} MB). Reanudando descarga por magnet...`
+            );
+          }
           await addMagnetToNode(entry.magnetURI, {
             role: entry.role,
             creatorWallet: entry.creatorWallet,

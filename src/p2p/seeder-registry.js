@@ -43,6 +43,8 @@ function sanitizeEntry(key, item) {
     creatorWallet: cleanWallet,
     role: String(item.role || "REEL").trim().toUpperCase() || "REEL",
     sizeBytes: Math.max(0, Math.floor(Number(item.sizeBytes) || 0)),
+    pieceLength: Math.max(0, Math.floor(Number(item.pieceLength) || 0)),
+    completed: item.completed !== false,
     addedAt: typeof item.addedAt === "string" ? item.addedAt : new Date().toISOString(),
     updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : new Date().toISOString()
   };
