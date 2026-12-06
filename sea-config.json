@@ -1,0 +1,5 @@
+{
+  "main": "dist/ptqvi-bundle.cjs",
+  "output": "dist/sea-prep.blob",
+  "disableExperimentalSEAWarning": true
+}

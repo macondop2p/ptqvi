@@ -17,18 +17,24 @@
     "torrentsDir": "./data/torrents",
     "stateFile": "./data/node-state.json"
   },
+  "replication": {
+    "minPaymentXno": 0.0001
+  },
   "p2p": {
     "wireExtensionName": "nanflix_xno_wire",
     "wireChunkBytes": 16384,
     "pricePerPieceXno": "0.0000000001",
     "bootstrapTrackers": [
-      "wss://tracker.openwebtorrent.com"
+      "wss://tracker.openwebtorrent.com",
+      "wss://tracker.webtorrent.dev"
     ]
   },
   "nano": {
     "rpcUrl": "https://rpc.nano.to",
     "fallbackRpcUrls": [
-      "https://rainstorm.city/api"
+      "https://rainstorm.city/api",
+      "https://nodes.nanolify.com/0",
+      "https://nano.app/api/rpc"
     ],
     "rpcTimeoutMs": 5000,
     "localRpcTimeoutMs": 2000,

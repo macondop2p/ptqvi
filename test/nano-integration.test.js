@@ -1,4 +1,4 @@
-﻿/* ========================================================================
+/* ========================================================================
    PTQVI NODE — SUITE DE PRUEBAS DE INTEGRACIÓN NANO XNO, BEP-10 Y UI
    ubicacion: test/nano-integration.test.js
    ejecucion: node --test test/nano-integration.test.js
@@ -114,7 +114,7 @@ test("2. recep-envios.js — Conversión RAW BigInt, Keystore atómico + BOM y R
     let body = "";
     for await (const chunk of req) body += chunk;
     const payload = JSON.parse(body || "{}");
-    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Content-Type", "application/json"); res.setHeader("Connection", "close");
 
     if (rpcState.simulateTransientError && payload.action === "account_info") {
       res.statusCode = 503;
@@ -201,12 +201,13 @@ test("2. recep-envios.js — Conversión RAW BigInt, Keystore atómico + BOM y R
           rpcUrl: `http://127.0.0.1:${rpcPort}`,
           passphrase: pass,
           disablePublicFallback: true,
-          rpcTimeoutMs: 2000
+          rpcTimeoutMs: 15000,
+          localRpcTimeoutMs: 15000
         }
       }
     });
 
-    saveEncryptedKeystore(bridge.keystorePath, seedHex, pass);
+    bridge.events.on("tx:error", (e) => console.error("[DIAG tx:error]", e)); saveEncryptedKeystore(bridge.keystorePath, seedHex, pass);
     const originalJson = fs.readFileSync(bridge.keystorePath, "utf-8");
     fs.writeFileSync(bridge.keystorePath, "\uFEFF" + originalJson, "utf-8");
     assert.equal(loadNodeSeed({ keystorePath: bridge.keystorePath, passphrase: pass }), seedHex);

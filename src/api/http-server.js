@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { HttpError, sendJson, createSecurityHelpers } from "./http-utils.js";
 import { createStaticUiHandler } from "./static-ui.js";
 import { createTorrentRoutesHandler } from "./routes-torrents.js";
-import { createGovernanceRoutesHandler } from "./routes-governance.js";
+import { createGovernanceRoutes } from "./routes-governance.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_DIR = path.resolve(__dirname, "../../ui");
@@ -59,19 +59,24 @@ export function startPtqviHttpServer({
       paths,
       seederEngine,
       paymentEngine,
+      payoutEngine: paymentEngine,
       nanoBridge,
       hasValidAdminToken
     });
 
   const { handlePublicGovernanceRoutes, handleAdminGovernanceRoutes } =
-    createGovernanceRoutesHandler({
+    createGovernanceRoutes({
       config,
       paths,
       startTimeMs,
+      startedAt: startTimeMs,
+      dataDir: paths.absData,
       tracker,
+      trackerServer: tracker,
       seederEngine,
       wireManager,
       paymentEngine,
+      payoutEngine: paymentEngine,
       nanoBridge,
       trustVerifier
     });

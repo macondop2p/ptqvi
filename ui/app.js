@@ -55,6 +55,9 @@ window.p2pStats = Object.assign(
   window.p2pStats || {}
 );
 
+// Control de última lectura por torrent del demonio para acumular deltas sin pisar el histórico
+const _demonioCursorPorHash = new Map();
+
 function toSafeBigIntChunks(value) {
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return 0n;
@@ -62,30 +65,47 @@ function toSafeBigIntChunks(value) {
 }
 
 function getBoothShareNumerator(isLicensed) {
-  const ratio = isLicensed
-    ? Number(window.appState?.boothShareLicensed) || 0.4
-    : Number(window.appState?.boothShareFree) || 0.9;
+  const candidate = isLicensed
+    ? window.appState?.boothShareLicensed
+    : window.appState?.boothShareFree;
+  const fallback = isLicensed ? 0.4 : 0.9;
+  const parsed =
+    candidate === null || candidate === undefined || candidate === ""
+      ? fallback
+      : Number(candidate);
+  const ratio = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : fallback;
   return BigInt(Math.max(0, Math.round(ratio * 100))); // Base 100 (ej. 40n o 90n)
 }
 
 /**
- * Conversión exacta de BigInt (raw) a string/number XNO sin desbordar Number.MAX_SAFE_INTEGER
+ * Conversión exacta de BigInt (raw) a string XNO sin desbordar Number.MAX_SAFE_INTEGER.
+ * Protegida con try/catch frente a cadenas no numéricas inesperadas.
  */
 function rawToXnoString(rawBigInt, decimals = 11) {
-  const value =
-    typeof rawBigInt === "bigint" ? rawBigInt : BigInt(String(rawBigInt || "0").trim() || "0");
-  const isNegative = value < 0n;
-  const abs = isNegative ? -value : value;
+  const safeDecimals = Math.max(0, Math.min(30, Number(decimals) || 11));
+  try {
+    const value =
+      typeof rawBigInt === "bigint"
+        ? rawBigInt
+        : BigInt(String(rawBigInt ?? "0").trim() || "0");
+    const isNegative = value < 0n;
+    const abs = isNegative ? -value : value;
 
-  const whole = abs / RAW_PER_XNO;
-  const remainder = abs % RAW_PER_XNO;
-  const fracFull = remainder.toString().padStart(30, "0").slice(0, decimals);
+    const whole = abs / RAW_PER_XNO;
+    const remainder = abs % RAW_PER_XNO;
+    const fracFull = remainder.toString().padStart(30, "0").slice(0, safeDecimals);
 
-  return `${isNegative ? "-" : ""}${whole.toString()}.${fracFull}`;
+    return safeDecimals > 0
+      ? `${isNegative ? "-" : ""}${whole.toString()}.${fracFull}`
+      : `${isNegative ? "-" : ""}${whole.toString()}`;
+  } catch {
+    return safeDecimals > 0 ? `0.${"0".repeat(safeDecimals)}` : "0";
+  }
 }
 
 function rawToXnoNumber(rawBigInt, decimals = 11) {
-  return Number(rawToXnoString(rawBigInt, decimals));
+  const parsed = Number(rawToXnoString(rawBigInt, decimals));
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 /**
@@ -198,9 +218,13 @@ function normalizarTorrentsDesdeApi(rawList) {
     const estSpentRaw = activeRawPorPieza * toSafeBigIntChunks(downChunks);
 
     const earnedXno =
-      typeof t.earnedXno === "number" ? t.earnedXno : rawToXnoNumber(estEarnedRaw, 11);
+      typeof t.earnedXno === "number" && Number.isFinite(t.earnedXno)
+        ? t.earnedXno
+        : rawToXnoNumber(estEarnedRaw, 11);
     const spentXno =
-      typeof t.spentXno === "number" ? t.spentXno : rawToXnoNumber(estSpentRaw, 11);
+      typeof t.spentXno === "number" && Number.isFinite(t.spentXno)
+        ? t.spentXno
+        : rawToXnoNumber(estSpentRaw, 11);
 
     return {
       ...t,
@@ -285,30 +309,54 @@ function procesarLogsDemonioPtqvi(rawLogs) {
 }
 
 /**
- * Selecciona una bobina en el estado global y sincroniza panel de detalles y peers
+ * Selecciona una bobina en el estado global y sincroniza panel de detalles y peers.
+ * Limpia selectedInfoHash cuando el torrent desaparece o la lista queda vacía.
  */
 let _isSelectingTorrent = false;
 
 function seleccionarTorrent(infoHash, targetTab = null) {
   if (_isSelectingTorrent) return;
   const normalized = String(infoHash || "").trim().toLowerCase();
-  if (!normalized) return;
 
   _isSelectingTorrent = true;
   try {
-    const torrentObj =
-      window.appState.torrents.find((t) => t.infoHash === normalized) || null;
+    const torrentsList = Array.isArray(window.appState.torrents)
+      ? window.appState.torrents
+      : [];
 
-    if (!torrentObj && window.appState.torrents.length > 0) {
+    if (!normalized || torrentsList.length === 0) {
+      window.appState.selectedInfoHash = "";
+      const panelComponent = document.querySelector("nanflix-details-panel");
+      if (panelComponent) {
+        if (typeof panelComponent.mostrarDetalleTorrent === "function") {
+          panelComponent.mostrarDetalleTorrent(null);
+        } else if (typeof panelComponent.renderizar === "function") {
+          panelComponent.renderizar(null);
+        }
+      }
+      const peersComponent = document.querySelector("nanflix-peerwallets");
+      if (peersComponent && typeof peersComponent.renderizar === "function") {
+        peersComponent.renderizar([], "");
+      }
+      return;
+    }
+
+    const torrentObj =
+      torrentsList.find((t) => t.infoHash === normalized) || null;
+
+    if (!torrentObj && window.appState.apiConnected) {
       window.appState.selectedInfoHash = "";
     } else {
       window.appState.selectedInfoHash = normalized;
     }
 
+    const activeHash = window.appState.selectedInfoHash;
     const panelComponent = document.querySelector("nanflix-details-panel");
     if (panelComponent) {
       if (typeof panelComponent.mostrarDetalleTorrent === "function") {
-        panelComponent.mostrarDetalleTorrent(torrentObj || { infoHash: normalized });
+        panelComponent.mostrarDetalleTorrent(
+          torrentObj || (activeHash ? { infoHash: activeHash } : null)
+        );
       } else if (typeof panelComponent.renderizar === "function") {
         panelComponent.renderizar(torrentObj);
       }
@@ -401,11 +449,16 @@ async function sincronizarConDemonioPtqvi() {
       }
     }
 
-    if (Number.isFinite(Number(statusData.nano?.seederShareLicensed))) {
-      window.appState.boothShareLicensed = Number(statusData.nano.seederShareLicensed);
+    const rawShareLic =
+      statusData.nano?.seederShareLicensed ?? statusData.p2p?.seederShareLicensed;
+    if (rawShareLic !== undefined && rawShareLic !== null && Number.isFinite(Number(rawShareLic))) {
+      window.appState.boothShareLicensed = Number(rawShareLic);
     }
-    if (Number.isFinite(Number(statusData.nano?.seederShareFree))) {
-      window.appState.boothShareFree = Number(statusData.nano.seederShareFree);
+
+    const rawShareFree =
+      statusData.nano?.seederShareFree ?? statusData.p2p?.seederShareFree;
+    if (rawShareFree !== undefined && rawShareFree !== null && Number.isFinite(Number(rawShareFree))) {
+      window.appState.boothShareFree = Number(rawShareFree);
     }
 
     const canSign = Boolean(statusData.nano?.hasNodeSeed ?? statusData.tulpa?.hasNodeSeed);
@@ -452,30 +505,36 @@ async function sincronizarConDemonioPtqvi() {
       window.appState.saldoWallet = Number(statusData.nano.balanceXno);
     }
 
-    // Recalcular contadores de bloques de 16 KB desde la telemetría real del nodo
-    let totalUpChunks = 0;
-    let totalDownChunks = 0;
-    let totalIngresosRaw = 0n;
-
+    // Acumular deltas incrementales desde la telemetría real del nodo sin sobrescribir el histórico de BD local
+    const activeHashes = new Set();
     for (const t of window.appState.torrents) {
-      const up = Math.max(0, Number(t.uploadedChunks16KB) || 0);
-      const down = Math.max(0, Number(t.downloadedChunks16KB) || 0);
-      const sharePct = getBoothShareNumerator(Boolean(t.creatorWallet));
+      const hash = t.infoHash;
+      if (!hash) continue;
+      activeHashes.add(hash);
 
-      totalUpChunks += up;
-      totalDownChunks += down;
-      totalIngresosRaw += (activeRawPorPieza * toSafeBigIntChunks(up) * sharePct) / 100n;
+      const upNow = Math.max(0, Number(t.uploadedChunks16KB) || 0);
+      const downNow = Math.max(0, Number(t.downloadedChunks16KB) || 0);
+      const prev = _demonioCursorPorHash.get(hash) || { up: 0, down: 0 };
+
+      // Si el nodo reinició el torrent desde 0, tomar upNow como nuevo delta; si creció, tomar la diferencia
+      const deltaUp = upNow >= prev.up ? upNow - prev.up : upNow;
+      const deltaDown = downNow >= prev.down ? downNow - prev.down : downNow;
+
+      _demonioCursorPorHash.set(hash, { up: upNow, down: downNow });
+
+      if (deltaUp > 0) {
+        registrarTransaccionP2P(hash, "upload", deltaUp);
+      }
+      if (deltaDown > 0) {
+        registrarTransaccionP2P(hash, "download", deltaDown);
+      }
     }
 
-    const totalGastosRaw = activeRawPorPieza * toSafeBigIntChunks(totalDownChunks);
-
-    if (totalUpChunks > 0 || window.p2pStats.chunksEnviados === 0) {
-      window.p2pStats.chunksEnviados = totalUpChunks;
-      window.p2pStats.ingresosRaw = totalIngresosRaw;
-    }
-    if (totalDownChunks > 0 || window.p2pStats.chunksRecibidos === 0) {
-      window.p2pStats.chunksRecibidos = totalDownChunks;
-      window.p2pStats.gastosRaw = totalGastosRaw;
+    // Limpiar cursores de torrents que ya fueron retirados del nodo (conservando su historial en p2pStats y localStorage)
+    for (const trackedHash of _demonioCursorPorHash.keys()) {
+      if (!activeHashes.has(trackedHash)) {
+        _demonioCursorPorHash.delete(trackedHash);
+      }
     }
 
     actualizarIndicadoresTulpaDOM();
@@ -573,8 +632,18 @@ function hidratarEstadisticasDesdeBD() {
 
     Object.values(db).forEach((item) => {
       if (!item) return;
-      const gRaw = BigInt(item.gastoRaw || "0");
-      const iRaw = BigInt(item.gananciaRaw || "0");
+      let gRaw = 0n;
+      let iRaw = 0n;
+      try {
+        gRaw = BigInt(String(item.gastoRaw || "0").trim() || "0");
+      } catch {
+        gRaw = 0n;
+      }
+      try {
+        iRaw = BigInt(String(item.gananciaRaw || "0").trim() || "0");
+      } catch {
+        iRaw = 0n;
+      }
 
       if (gRaw > 0n && !item.gastoTotal) {
         item.gastoTotal = rawToXnoNumber(gRaw, 11);

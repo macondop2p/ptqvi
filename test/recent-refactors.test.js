@@ -1,3 +1,12 @@
+if (typeof globalThis.sessionStorage === "undefined") {
+  const _memStore = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => (_memStore.has(k) ? _memStore.get(k) : null),
+    setItem: (k, v) => _memStore.set(k, String(v)),
+    removeItem: (k) => _memStore.delete(k),
+    clear: () => _memStore.clear()
+  };
+}
 /* ========================================================================
    SUITE DE VERIFICACIÓN — REFACTORIZACIONES DE COOLDOWN BEP-10 Y PRICING SWARM
    Ubicación: test/recent-refactors.test.js
@@ -191,9 +200,10 @@ test("3. pricing-swarm: precisión decimal, sin duplicar cliente y limpieza de t
       this.torrents.push(t);
       return t;
     }
-    remove(infoHash) {
-      removedHashes.push(String(infoHash).toLowerCase());
-      const idx = this.torrents.findIndex((t) => t.infoHash === String(infoHash).toLowerCase());
+    remove(target) {
+      const hash = String(typeof target === "object" && target !== null ? target.infoHash : target || "").toLowerCase();
+      removedHashes.push(hash);
+      const idx = this.torrents.findIndex((t) => t.infoHash === hash);
       if (idx >= 0) {
         this.torrents[idx].destroyed = true;
         this.torrents.splice(idx, 1);

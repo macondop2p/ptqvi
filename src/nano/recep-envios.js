@@ -752,9 +752,30 @@ export function createPtqviNanoBridge({ config = {}, dataDir = "./data" } = {}) 
     }
   }
 
+  function initWallet({ seed, passphrase = "", password = "", index = accountIndex, keystorePath: customPath = keystorePath } = {}) {
+    const cleanSeed = String(seed || "").trim().toUpperCase();
+    const secretPass = String(passphrase || password || "");
+    if (!HEX_64_REGEX.test(cleanSeed)) {
+      throw new Error("La semilla Nano debe tener exactamente 64 caracteres hexadecimales.");
+    }
+    if (secretPass.trim().length < 8) {
+      throw new Error("La contraseña del keystore debe tener al menos 8 caracteres visibles.");
+    }
+    saveEncryptedKeystore(customPath, cleanSeed, secretPass);
+    process.env.PTQVI_KEYSTORE_PASS = secretPass;
+    setKeystorePassphrase(secretPass);
+    const derived = deriveNanoAccount(cleanSeed, Number.isInteger(index) && index >= 0 ? index : accountIndex);
+    return {
+      address: derived.address,
+      walletAddress: derived.address,
+      hasNodeSeed: true
+    };
+  }
+
   return {
     events,
     keystorePath,
+    initWallet,
     hasNodeSeed,
     isKeystoreUnlocked,
     setKeystorePassphrase,

@@ -16,7 +16,9 @@ const NANO_WALLET_REGEX = /^(?:nano|xrb)_[13][13456789abcdefghijkmnopqrstuwxyz]{
 const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 
 function base32ToHex40(base32Str) {
-  const clean = String(base32Str || "").trim().toLowerCase();
+  const clean = String(base32Str || "")
+    .trim()
+    .toLowerCase();
   if (clean.length !== 32) return "";
   let bits = 0;
   let value = 0;
@@ -35,7 +37,9 @@ function base32ToHex40(base32Str) {
 }
 
 function extractNormalizedBtih(magnetURI) {
-  const match = String(magnetURI || "").trim().match(VALID_MAGNET_BTIH_REGEX);
+  const match = String(magnetURI || "")
+    .trim()
+    .match(VALID_MAGNET_BTIH_REGEX);
   if (!match) return "";
   const raw = match[1].toLowerCase();
   return raw.length === 32 ? base32ToHex40(raw) : raw;
@@ -75,13 +79,13 @@ export function createTorrentRoutesHandler({
 
   try {
     if (fs.existsSync(consumedTxFile)) {
-      const parsed = JSON.parse(
-        fs.readFileSync(consumedTxFile, "utf-8").replace(/^\uFEFF/, "")
-      );
+      const parsed = JSON.parse(fs.readFileSync(consumedTxFile, "utf-8").replace(/^\uFEFF/, ""));
       if (Array.isArray(parsed)) {
         // Migración automática desde formato array legado
         parsed.slice(-MAX_CONSUMED_TX_HISTORY).forEach((h) => {
-          const norm = String(h || "").trim().toUpperCase();
+          const norm = String(h || "")
+            .trim()
+            .toUpperCase();
           if (/^[0-9A-F]{64}$/.test(norm)) {
             consumedTxRecords.set(norm, { infoHash: "", consumedAt: "" });
           }
@@ -90,10 +94,14 @@ export function createTorrentRoutesHandler({
         Object.entries(parsed)
           .slice(-MAX_CONSUMED_TX_HISTORY)
           .forEach(([hash, meta]) => {
-            const norm = String(hash || "").trim().toUpperCase();
+            const norm = String(hash || "")
+              .trim()
+              .toUpperCase();
             if (/^[0-9A-F]{64}$/.test(norm)) {
               consumedTxRecords.set(norm, {
-                infoHash: String(meta?.infoHash || "").trim().toLowerCase(),
+                infoHash: String(meta?.infoHash || "")
+                  .trim()
+                  .toLowerCase(),
                 consumedAt: String(meta?.consumedAt || "")
               });
             }
@@ -111,7 +119,9 @@ export function createTorrentRoutesHandler({
       if (oldest) consumedTxRecords.delete(oldest);
     }
     consumedTxRecords.set(txHash, {
-      infoHash: String(infoHash || "").trim().toLowerCase(),
+      infoHash: String(infoHash || "")
+        .trim()
+        .toLowerCase(),
       consumedAt: new Date().toISOString()
     });
 
@@ -166,17 +176,13 @@ export function createTorrentRoutesHandler({
    */
   async function handlePublicTorrentRoutes(req, res, pathname) {
     if (req.method === "GET" && pathname === "/api/torrents") {
-      const telemetry = seederEngine?.getSwarmTelemetry
-        ? seederEngine.getSwarmTelemetry()
-        : { torrents: [] };
+      const telemetry = seederEngine?.getSwarmTelemetry ? seederEngine.getSwarmTelemetry() : { torrents: [] };
       sendJson(res, 200, { ok: true, ...telemetry });
       return true;
     }
 
     if (req.method === "GET" && pathname === "/api/peers") {
-      const telemetry = seederEngine?.getSwarmTelemetry
-        ? seederEngine.getSwarmTelemetry()
-        : { torrents: [] };
+      const telemetry = seederEngine?.getSwarmTelemetry ? seederEngine.getSwarmTelemetry() : { torrents: [] };
       const peers = [];
       for (const t of telemetry.torrents || []) {
         for (const p of t.peers || []) {
@@ -196,20 +202,17 @@ export function createTorrentRoutesHandler({
       const magnet = String(body.magnetURI || body.magnetUri || body.magnet || "").trim();
       const requestedBtih = extractNormalizedBtih(magnet);
       if (!magnet || !requestedBtih) {
-        throw new HttpError(
-          400,
-          "magnetURI inválido o ausente: se requiere hash BTIH válido (40 hex)."
-        );
+        throw new HttpError(400, "magnetURI inválido o ausente: se requiere hash BTIH válido (40 hex).");
       }
 
       const cleanCreator = validateOptionalWallet(body.creatorWallet);
       const cleanTitle = String(body.title || body.name || "").trim();
       const role = String(body.role || "REEL").trim() || "REEL";
 
-      const nodeWallet = nanoBridge?.getActiveWalletAddress
-        ? nanoBridge.getActiveWalletAddress()
-        : "";
-      const txHash = String(body.payment?.txHash || "").trim().toUpperCase();
+      const nodeWallet = nanoBridge?.getActiveWalletAddress ? nanoBridge.getActiveWalletAddress() : "";
+      const txHash = String(body.payment?.txHash || "")
+        .trim()
+        .toUpperCase();
       const isAdminBypass = hasValidAdminToken(req);
 
       if (nodeWallet && !isAdminBypass) {
@@ -262,10 +265,10 @@ export function createTorrentRoutesHandler({
 
         inFlightTxHashes.add(txHash);
         try {
-          const minPaymentXno = Number(config?.replication?.minPaymentXno) || 0;
+          const minPaymentXno = Number(config?.replication?.minPaymentXno ?? 0.0001);
           const verification = await verifyPaymentWithRetry(txHash, nodeWallet, {
-            maxAttempts: 5,
-            delayMs: 1200,
+            maxAttempts: 6,
+            delayMs: 1500,
             minAmountXno: minPaymentXno
           });
 
@@ -284,6 +287,9 @@ export function createTorrentRoutesHandler({
 
         if (typeof nanoBridge?.sweepReceivableBlocks === "function") {
           nanoBridge.sweepReceivableBlocks().catch(() => {});
+          setTimeout(() => {
+            nanoBridge.sweepReceivableBlocks().catch(() => {});
+          }, 3500);
         }
       }
 
@@ -293,11 +299,10 @@ export function createTorrentRoutesHandler({
         name: cleanTitle
       });
 
-      if (paymentEngine?.setTorrentEconomicPolicy && added?.infoHash) {
+      if (paymentEngine?.setTorrentEconomicPolicy && added?.infoHash && Number(body.pricePerChunkXno) > 0) {
         paymentEngine.setTorrentEconomicPolicy(added.infoHash, {
           creatorWallet: cleanCreator,
-          pricePerChunkXno:
-            Number(body.pricePerChunkXno) > 0 ? Number(body.pricePerChunkXno) : undefined,
+          pricePerChunkXno: Number(body.pricePerChunkXno),
           isCommunityFree: !cleanCreator
         });
       }
@@ -358,10 +363,7 @@ export function createTorrentRoutesHandler({
       return true;
     }
 
-    if (
-      req.method === "POST" &&
-      (pathname === "/api/torrents/seed" || pathname === "/api/torrents/start_seed")
-    ) {
+    if (req.method === "POST" && (pathname === "/api/torrents/seed" || pathname === "/api/torrents/start_seed")) {
       if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
 
       const body = await readJsonBody(req);
@@ -393,10 +395,7 @@ export function createTorrentRoutesHandler({
       return true;
     }
 
-    if (
-      req.method === "POST" &&
-      (pathname === "/api/torrents/add" || pathname === "/api/torrents/add_magnet_leech")
-    ) {
+    if (req.method === "POST" && (pathname === "/api/torrents/add" || pathname === "/api/torrents/add_magnet_leech")) {
       if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
 
       const body = await readJsonBody(req);
@@ -421,10 +420,7 @@ export function createTorrentRoutesHandler({
       return true;
     }
 
-    if (
-      req.method === "POST" &&
-      (pathname === "/api/torrents/pause" || pathname === "/api/torrents/pause_torrent")
-    ) {
+    if (req.method === "POST" && (pathname === "/api/torrents/pause" || pathname === "/api/torrents/pause_torrent")) {
       if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
       const { torrent } = await resolveTorrentFromRequest(req);
       if (!torrent) throw new HttpError(404, "Torrent no encontrado.");
@@ -438,10 +434,7 @@ export function createTorrentRoutesHandler({
       return true;
     }
 
-    if (
-      req.method === "POST" &&
-      (pathname === "/api/torrents/resume" || pathname === "/api/torrents/resume_torrent")
-    ) {
+    if (req.method === "POST" && (pathname === "/api/torrents/resume" || pathname === "/api/torrents/resume_torrent")) {
       if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
       const { torrent } = await resolveTorrentFromRequest(req);
       if (!torrent) throw new HttpError(404, "Torrent no encontrado.");
@@ -456,8 +449,7 @@ export function createTorrentRoutesHandler({
     }
 
     if (
-      (req.method === "POST" &&
-        (pathname === "/api/torrents/remove" || pathname === "/api/torrents/remove_torrent")) ||
+      (req.method === "POST" && (pathname === "/api/torrents/remove" || pathname === "/api/torrents/remove_torrent")) ||
       (req.method === "DELETE" && pathname.startsWith("/api/torrents/"))
     ) {
       if (!seederEngine) throw new HttpError(503, "Motor Seeder no inicializado.");
